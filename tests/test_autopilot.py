@@ -49,19 +49,36 @@ def test_auto_tune_preserves_tokens_per_step_across_gpu_tiers() -> None:
     )
     assert scaled.use_fp8 is True
     assert scaled.model.gradient_checkpointing is False
-    # On 80 GB H100/A100 or 2.0B MoE on 96 GB, gradient checkpointing stays enabled
+    # On 80 GB A100/H100 (79.25 GB real), 1.2B MoE must pick mbs=8 (never collapse 6->3->1!)
     scaled_80g = auto_tune_train_config(
         get_preset("scale-1.2b-moe"),
         {
             "cuda_available": True,
-            "vram_gb": 80.0,
-            "compute_capability": "9.0",
+            "vram_gb": 79.25,
+            "compute_capability": "8.0",
             "bf16_supported": True,
-            "fp8_capable": True,
-            "torchao_available": True,
+            "fp8_capable": False,
+            "torchao_available": False,
         },
     )
-    assert scaled_80g.model.gradient_checkpointing is True
+    assert scaled_80g.micro_batch_size == 8
+    assert scaled_80g.grad_accum_steps == 32
+    assert scaled_80g.model.gradient_checkpointing is False
+    # On 40 GB A100, 1.2B MoE picks mbs=4 with checkpointing
+    scaled_40g = auto_tune_train_config(
+        get_preset("scale-1.2b-moe"),
+        {
+            "cuda_available": True,
+            "vram_gb": 40.0,
+            "compute_capability": "8.0",
+            "bf16_supported": True,
+            "fp8_capable": False,
+            "torchao_available": False,
+        },
+    )
+    assert scaled_40g.micro_batch_size == 4
+    assert scaled_40g.grad_accum_steps == 64
+    assert scaled_40g.model.gradient_checkpointing is True
     scaled_2b = auto_tune_train_config(
         get_preset("scale-2.0b-moe"),
         {

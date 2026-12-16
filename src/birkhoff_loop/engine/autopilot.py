@@ -154,7 +154,7 @@ def auto_tune_train_config(
     # Empirically safe micro-batch & checkpointing settings per GPU VRAM tier
     if is_scaled_moe:
         if vram_gb >= 90:
-            # 95 GB RTX PRO 6000 Blackwell: 1.2B fits cleanly (~52 GB) without activation
+            # 95 GB RTX PRO 6000 Blackwell: 1.2B fits cleanly (~54 GB) without activation
             # recomputation (~35-40% faster!); automatic OOM backoff turns ckpt_grad on if needed.
             if cfg.preset_name == "scale-1.2b-moe":
                 mbs = 8
@@ -163,13 +163,19 @@ def auto_tune_train_config(
                 mbs = 6
                 cfg.model.gradient_checkpointing = True
         elif vram_gb >= 75:
-            mbs = 6 if cfg.preset_name == "scale-1.2b-moe" else 4
-            cfg.model.gradient_checkpointing = True
+            # 80 GB A100/H100: 1.2B fits at mbs=8 (~55 GB) w/o ckpt_grad (OOM backoff enables
+            # ckpt_grad while preserving mbs=8 & torch.compile if peak memory ever gets tight).
+            if cfg.preset_name == "scale-1.2b-moe":
+                mbs = 8
+                cfg.model.gradient_checkpointing = False
+            else:
+                mbs = 4
+                cfg.model.gradient_checkpointing = True
         elif vram_gb >= 38:
-            mbs = 2
+            mbs = 4 if cfg.preset_name == "scale-1.2b-moe" else 2
             cfg.model.gradient_checkpointing = True
         else:
-            mbs = 1
+            mbs = 2 if cfg.preset_name == "scale-1.2b-moe" else 1
             cfg.model.gradient_checkpointing = True
     elif cfg.preset_name == "debug-tiny":
         mbs = cfg.micro_batch_size
@@ -187,9 +193,9 @@ def auto_tune_train_config(
             mbs = 2
             cfg.model.gradient_checkpointing = True
 
-    # Ensure mbs divides target_batch_seqs cleanly (or round grad_accum up)
+    # Ensure mbs divides target_batch_seqs cleanly (step down by 1 so 6 -> 4, never 6 -> 3 -> 1!)
     while mbs > 1 and target_batch_seqs % mbs != 0:
-        mbs //= 2
+        mbs -= 1
     cfg.micro_batch_size = max(1, mbs)
     cfg.grad_accum_steps = max(1, math.ceil(target_batch_seqs / cfg.micro_batch_size))
 
