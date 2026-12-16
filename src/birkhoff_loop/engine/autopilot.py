@@ -163,11 +163,11 @@ def auto_tune_train_config(
                 mbs = 6
                 cfg.model.gradient_checkpointing = True
         elif vram_gb >= 75:
-            # 80 GB A100/H100: 1.2B fits at mbs=8 (~55 GB) w/o ckpt_grad (OOM backoff enables
-            # ckpt_grad while preserving mbs=8 & torch.compile if peak memory ever gets tight).
+            # 80 GB A100/H100: 1.2B peaks slightly above 79.25 GB w/o ckpt_grad; start directly
+            # with mbs=8 + ckpt_grad=True (skips wasted Attempt-1 OOM while keeping full compile).
             if cfg.preset_name == "scale-1.2b-moe":
                 mbs = 8
-                cfg.model.gradient_checkpointing = False
+                cfg.model.gradient_checkpointing = True
             else:
                 mbs = 4
                 cfg.model.gradient_checkpointing = True

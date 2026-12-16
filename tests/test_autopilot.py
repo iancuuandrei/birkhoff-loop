@@ -63,7 +63,7 @@ def test_auto_tune_preserves_tokens_per_step_across_gpu_tiers() -> None:
     )
     assert scaled_80g.micro_batch_size == 8
     assert scaled_80g.grad_accum_steps == 32
-    assert scaled_80g.model.gradient_checkpointing is False
+    assert scaled_80g.model.gradient_checkpointing is True
     # On 40 GB A100, 1.2B MoE picks mbs=4 with checkpointing
     scaled_40g = auto_tune_train_config(
         get_preset("scale-1.2b-moe"),
