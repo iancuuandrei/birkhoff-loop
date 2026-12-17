@@ -55,3 +55,11 @@ Every architectural component is unit-tested to verify **zero future-token leaka
 `latest.pt` records model and optimizer states, step and token counts, supported loader cursors, Torch RNG, the loss-spike guard and decay-tail averaging state. `pre_decay.pt` captures the transition before switching mixtures. `best.pt` and `swa.pt` support evaluation. Checkpoint writes use a temporary file followed by replacement.
 
 Shard cursors support deterministic restoration with unchanged data and batching. Streamed loaders do not serialize prefetched text or token buffers. Curated streaming advances its shuffle seed on restart. A restored step count alone cannot guarantee an identical continuation. Use a fresh run directory for new experiments to avoid mixing old training or evaluation artifacts with corrected runs.
+
+### Continuing an older run
+
+Use `birkhoff-train --resume-from /path/to/latest.pt --preset scale-1.2b-moe --out-dir /path/to/continued` with the original data source, total token budget and effective batch size. A new output directory protects the old checkpoint. On subsequent sessions point `--resume-from` at the new directory's `latest.pt`. The trainer refuses a missing explicit checkpoint, a different existing destination checkpoint, incompatible model settings or a changed number of tokens per step. Microbatch size and accumulation may change together. Gradient checkpointing may change.
+
+For Autopilot in the original run folder, select the same mode, Drive root, run folder, token budget and source. Enable `REQUIRE_RESUME` in notebook 00 or pass `--require-resume` on the CLI. This requires `runs/<run_name>/latest.pt` for each training stage still to run. Check the printed step and token counts. A later log entry cannot restore an optimizer update absent from the checkpoint.
+
+Older model configurations without `routing_version` retain version 1 for the life of the resumed run. The updated training objective and streaming partition apply going forward. The earlier validation history used a different split. Interpret any retained best loss accordingly. Old files lack some recent restart metadata, including RNG and SWA state and the original source name and token budget.

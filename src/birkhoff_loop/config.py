@@ -177,6 +177,7 @@ class TrainConfig:
     eval_batches: int = 20
     save_interval: int = 500
     resume: bool = True
+    resume_from: str | None = None  # Explicit training checkpoint. Never fall back to step zero.
 
     model: ModelConfig = field(default_factory=ModelConfig)
 

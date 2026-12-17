@@ -46,7 +46,9 @@ def main_train() -> None:
     parser.add_argument("--grad-accum", type=int, default=None)
     parser.add_argument("--fp8", action="store_true", help="Enable torchao float8 training (H100 / RTX PRO 6000)")
     parser.add_argument("--no-compile", action="store_true")
-    parser.add_argument("--no-resume", action="store_true")
+    resume = parser.add_mutually_exclusive_group()
+    resume.add_argument("--no-resume", action="store_true")
+    resume.add_argument("--resume-from", help="Require a training checkpoint, e.g. /path/to/latest.pt")
     args = parser.parse_args()
 
     cfg = get_preset(args.preset)
@@ -71,6 +73,7 @@ def main_train() -> None:
         cfg.use_compile = False
     if args.no_resume:
         cfg.resume = False
+    cfg.resume_from = args.resume_from
 
     trainer = Trainer(cfg)
     result = trainer.train(max_steps=args.max_steps)
@@ -218,6 +221,7 @@ def main_autopilot() -> None:
     parser.add_argument("--fp8", action="store_true", help="Force-enable torchao FP8 when hardware supports it")
     parser.add_argument("--no-fp8", action="store_true", help="Force-disable FP8")
     parser.add_argument("--no-compile", action="store_true")
+    parser.add_argument("--require-resume", action="store_true", help="Require latest.pt in each training run")
     parser.add_argument("--no-zeroshot", action="store_true")
     parser.add_argument("--no-lens", action="store_true")
     parser.add_argument("--no-multihop", action="store_true")
@@ -247,6 +251,7 @@ def main_autopilot() -> None:
         ablation_presets=args.ablation_presets if args.ablation_presets else list(ABLATION_LADDER),
         enable_fp8=enable_fp8,
         disable_compile=args.no_compile,
+        require_resume=args.require_resume,
         eval_batches=args.eval_batches,
         run_multihop=not args.no_multihop,
         run_tuned_lens=not args.no_lens,

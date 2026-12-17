@@ -299,6 +299,7 @@ class AutopilotConfig:
     ablation_presets: list[str] = field(default_factory=lambda: list(ABLATION_LADDER))
     enable_fp8: bool | None = None  # None = auto
     disable_compile: bool = False
+    require_resume: bool = False
 
     # Evaluation settings
     eval_batches: int = 20
@@ -619,6 +620,9 @@ class AutopilotRunner:
         if self._stage_done(stage_key) and (best_ckpt.exists() or latest_ckpt.exists()):
             print(f"[autopilot] Skipping completed training stage `{preset_name}`.")
             return self.state["results"].get(stage_key, {})
+
+        if self.cfg.require_resume:
+            cfg.resume_from = str(latest_ckpt)
 
         self._notify(
             f"Training `{preset_name}`",

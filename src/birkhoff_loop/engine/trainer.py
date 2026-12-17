@@ -72,6 +72,48 @@ def load_checkpoint(
     return model, payload
 
 
+def _training_checkpoint(cfg: TrainConfig, latest: Path) -> tuple[Path, dict[str, Any] | None]:
+    """Resolve the checkpoint before initializing the model, loaders or optimizers."""
+    path = latest
+    if cfg.resume_from is not None:
+        if not cfg.resume:
+            raise ValueError("resume_from conflicts with resume=False")
+        path = Path(cfg.resume_from)
+        if not path.is_file():
+            raise FileNotFoundError(f"Required checkpoint missing: {path}. Refusing to start from zero.")
+        if latest.exists() and not path.samefile(latest):
+            raise ValueError(f"Destination already has {latest}. Resume that file or use a new output directory.")
+    elif not cfg.resume or not latest.exists():
+        return latest, None
+
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    saved = ModelConfig.from_dict(payload["model_config"])
+    # The old hash addresses learned table rows. The old depth-module slots also
+    # determine AdamW parameter order, even though two of them received no gradients.
+    cfg.model.routing_version = saved.routing_version
+    expected = cfg.model.to_dict()
+    mismatches = [
+        k for k, v in saved.to_dict().items() if k != "gradient_checkpointing" and expected[k] != v
+    ]
+    if mismatches:
+        raise ValueError(f"Model configuration differs from {path}: {', '.join(mismatches)}")
+    step, tokens = int(payload["step"]), int(payload["tokens_seen"])
+    if step < 0 or tokens != step * cfg.tokens_per_step:
+        raise ValueError(
+            f"Checkpoint has {tokens} tokens after {step} steps. "
+            f"Restore the original tokens per step (configured {cfg.tokens_per_step})."
+        )
+    if cfg.resume_from is not None and step == 0:
+        raise ValueError("Explicit resume requires at least one saved step")
+    contract = payload.get("training_config", {})
+    for field in ("data_source", "seq_len", "seed"):
+        if field in contract and contract[field] != getattr(cfg, field):
+            raise ValueError(f"Checkpoint {field}={contract[field]!r} differs from requested {getattr(cfg, field)!r}")
+    if step and (not payload.get("adamw_state") or "muon_state" not in payload):
+        raise ValueError("Missing optimizer state in training checkpoint")
+    return path, payload
+
+
 class Trainer:
     """Single-GPU trainer engineered for restartable Colab sessions and ablations."""
 
@@ -98,15 +140,11 @@ class Trainer:
             torch.backends.cuda.matmul.allow_tf32 = False  # preserve FP32 Gram recurrences
             torch.backends.cudnn.allow_tf32 = True
 
-        resume_path = self.out_dir / "latest.pt"
-        resume_state = None
-        if cfg.resume and resume_path.exists():
-            resume_state = torch.load(resume_path, map_location="cpu", weights_only=False)
-            cfg.model.routing_version = ModelConfig.from_dict(resume_state["model_config"]).routing_version
+        resume_path, resume_state = _training_checkpoint(cfg, self.out_dir / "latest.pt")
 
         self.raw_model = BirkhoffLoopLM(
             cfg.model,
-            build_canonical_vocab=build_canonical_vocab,
+            build_canonical_vocab=build_canonical_vocab and resume_state is None,
         ).to(self.device)
         self.fp8_active = _maybe_enable_fp8(self.raw_model, cfg.use_fp8)
 
@@ -283,6 +321,12 @@ class Trainer:
             "tokens_seen": self.tokens_seen,
             "best_val_loss": self.best_val_loss,
             "model_config": self.cfg.model.to_dict(),
+            "training_config": {
+                "data_source": self.cfg.data_source,
+                "seq_len": self.cfg.seq_len,
+                "seed": self.cfg.seed,
+                "total_tokens": self.cfg.total_tokens,
+            },
             "model_state": self.raw_model.state_dict(),
             "muon_state": self.muon_opt.state_dict() if self.muon_opt is not None else None,
             "adamw_state": self.adamw_opt.state_dict(),
@@ -306,7 +350,9 @@ class Trainer:
     def _resume(self, ckpt_path: Path, payload: dict[str, Any]) -> None:
         cleaned = {k.replace("_orig_mod.", ""): v for k, v in payload["model_state"].items()}
         self.raw_model.load_state_dict(cleaned)
-        if self.muon_opt is not None and payload.get("muon_state") is not None:
+        if (self.muon_opt is None) != (payload.get("muon_state") is None):
+            raise ValueError("Muon optimizer state does not match the model")
+        if self.muon_opt is not None:
             self.muon_opt.load_state_dict(payload["muon_state"])
         self.adamw_opt.load_state_dict(payload["adamw_state"])
         self.step = int(payload["step"])
@@ -327,7 +373,10 @@ class Trainer:
             self.train_loader, "load_state_dict"
         ):
             self.train_loader.load_state_dict(payload["train_loader_state"])
-        print(f"[resume] Loaded {ckpt_path} at step {self.step} ({self.tokens_seen:,} tokens)")
+        print(
+            f"[resume] Loaded {ckpt_path} at step {self.step} ({self.tokens_seen:,} tokens), "
+            f"routing v{self.cfg.model.routing_version}, next step {self.step + 1}"
+        )
 
     @torch.no_grad()
     def evaluate(self) -> dict[str, float]:
