@@ -1,7 +1,7 @@
 // Zero-dependency C++20 + OpenMP native acceleration engine for Birkhoff-Loop.
 //
 // Routines:
-//   1. engram_hash_batch      — Bit-exact CPU multi-head causal rolling N-gram prime hasher
+//   1. engram_hash_batch_v2      — Bit-exact CPU multi-head causal rolling N-gram prime hasher
 //                               (matches PyTorch EngramMemory.lookup for async host prefetching)
 //   2. generate_multihop_batch — OpenMP-parallel xoshiro256++ Hamiltonian cycle generator
 //   3. paired_block_bootstrap — OpenMP-parallel moving-block bootstrap for NLL delta CI / p-value
@@ -77,7 +77,7 @@ static inline int64_t py_mod(int64_t a, int64_t m) {
 // ---------------------------------------------------------------------------
 // Computes global embedding indices [B, T, total_heads] identically to PyTorch
 // EngramMemory.lookup(), enabling ultra-fast host-CPU async prefetching.
-BI_EXPORT void engram_hash_batch(
+BI_EXPORT void engram_hash_batch_v2(
     const int64_t* token_ids,     // [B * T]
     const int64_t* canonical_map, // [vocab_size]
     int64_t vocab_size,
@@ -114,10 +114,12 @@ BI_EXPORT void engram_hash_batch(
                 const int64_t* act_h = hash_active + h * max_order;
                 for (int64_t s = 0; s < max_order; ++s) {
                     if (act_h[s] != 0) {
-                        const int64_t c_val = (t >= s) ? canon[static_cast<size_t>(t - s)] : 0;
-                        // Wrapping int64 multiply + add matching PyTorch int64 semantics
+                        const int64_t c_val = (t >= s) ? canon[static_cast<size_t>(t - s)] : -1;
+                        // Unsigned 32-bit mixing, including the zero padding sentinel.
                         const uint64_t u_acc = static_cast<uint64_t>(acc) * static_cast<uint64_t>(kMix);
-                        const uint64_t u_tok = static_cast<uint64_t>(c_val + 1) * static_cast<uint64_t>(mult_h[s]);
+                        uint32_t u_tok = (static_cast<uint32_t>(c_val) + 1u) * static_cast<uint32_t>(mult_h[s]);
+                        u_tok = (u_tok ^ (u_tok >> 16)) * 0x45D9F3Bu;
+                        u_tok ^= u_tok >> 16;
                         const int64_t combined = static_cast<int64_t>(u_acc + u_tok);
                         acc = py_mod(combined, table_size);
                     }
@@ -192,7 +194,9 @@ BI_EXPORT void generate_multihop_batch_cpp(
 
         xb[pos] = query_token;
         xb[pos + 1] = vocab_offset + start;
-        xb[pos + 2] = answer_token;
+        // Encode the requested depth in the answer marker, skipping node IDs.
+        const int64_t marker = answer_token + hops;
+        xb[pos + 2] = (marker >= vocab_offset) ? marker + num_nodes : marker;
         yb[pos + 2] = vocab_offset + cur;
     }
 }
@@ -201,7 +205,7 @@ BI_EXPORT void generate_multihop_batch_cpp(
 // 3. OpenMP Paired Moving-Block Bootstrap (Statistical Significance Engine)
 // ---------------------------------------------------------------------------
 // Computes bootstrap distribution of mean(loss_b - loss_a) over contiguous blocks
-// to produce exact 95% CI and one-sided p-value (P(mean_delta >= 0)).
+// for percentile intervals and a centered one-sided test in Python.
 BI_EXPORT void paired_block_bootstrap_cpp(
     const double* diffs,   // [n_samples] = loss_candidate - loss_baseline (negative = better)
     int64_t n_samples,

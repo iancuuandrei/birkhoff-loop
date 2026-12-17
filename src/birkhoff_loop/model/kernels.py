@@ -1,6 +1,6 @@
 """Four custom fused Triton GPU kernels with automatic zero-overhead PyTorch fallbacks:
 
-  1. `fast_sinkhorn_knopp`  — 4x4 register-resident log-Sinkhorn projection + Birkhoff VJP
+  1. `fast_sinkhorn_knopp`  — 4x4 register-resident log-Sinkhorn projection + finite-iteration VJP
   2. `fast_mhc_stream_write`— Fused 4-stream Birkhoff mix `H_res @ x + H_post * y` (1 HBM pass!)
   3. `fast_engram_hash`     — Fused multi-head causal rolling prime hasher (zero unfold/temp allocs!)
   4. `fast_diff_v2_cancel`  — Fused DIFF V2 interleaved `attn1 - sigmoid(lam)*attn2` + transpose
@@ -31,9 +31,11 @@ def sinkhorn_knopp_pytorch(
     num_iters: int = 15,
     eps: float = 1e-8,
 ) -> torch.Tensor:
-    """Pure PyTorch log-domain Sinkhorn-Knopp projection onto the Birkhoff polytope."""
+    """Finite log-Sinkhorn iteration. Column residuals can remain after the final row step."""
+    if num_iters < 1 or eps <= 0:
+        raise ValueError("Sinkhorn requires positive num_iters and eps")
     orig_dtype = logits.dtype
-    log_m = logits.float()
+    log_m = logits if logits.dtype == torch.float64 else logits.float()
     for _ in range(num_iters):
         log_m = log_m - torch.logsumexp(log_m, dim=-2, keepdim=True)
         log_m = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
@@ -50,7 +52,7 @@ def mhc_stream_write_pytorch(
 ) -> torch.Tensor:
     """Exact PyTorch n-stream Birkhoff mix + scatter (Inductor-fusible, avoids tiny cuBLAS bmm)."""
     dt = x_streams.dtype
-    hr = h_res.to(dt)
+    hr = h_res
     hp = h_post.to(dt).unsqueeze(-1)
     y = sublayer_out.to(dt).unsqueeze(-2)
     if x_streams.shape[2] == 4:
@@ -67,7 +69,7 @@ def mhc_stream_write_pytorch(
         )
     else:
         mixed = (hr.unsqueeze(-1) * x_streams.unsqueeze(-3)).sum(dim=-2)
-    return mixed + hp * y
+    return (mixed + hp.to(hr.dtype) * y).to(dt)
 
 
 def engram_hash_pytorch(
@@ -76,12 +78,13 @@ def engram_hash_pytorch(
     hash_active: torch.Tensor,
     head_offsets: torch.Tensor,
     table_size: int,
+    hash_version: int = 2,
 ) -> torch.Tensor:
     """Exact PyTorch vectorized causal rolling prime hash -> [B, T, total_heads]."""
     bsz, seq_len = canon.shape
     total_heads, max_order = hash_mults.shape
     if max_order > 1:
-        padded = F.pad(canon, (max_order - 1, 0), value=0)
+        padded = F.pad(canon, (max_order - 1, 0), value=-1 if hash_version == 2 else 0)
         shifts = padded.unfold(dimension=1, size=max_order, step=1).flip(-1)
     else:
         shifts = canon.unsqueeze(-1)
@@ -89,6 +92,12 @@ def engram_hash_pytorch(
     acc = torch.zeros((bsz, seq_len, total_heads), device=canon.device, dtype=torch.int64)
     for s in range(max_order):
         tok_s = (shifts[:, :, s : s + 1] + 1) * hash_mults[:, s].view(1, 1, -1)
+        if hash_version == 2:
+            # Mix the high bits of each head's product before reducing modulo S.
+            # Mask explicitly to keep all operations within positive int64.
+            tok_s = tok_s & 0xFFFFFFFF
+            tok_s = ((tok_s ^ (tok_s >> 16)) * 0x45D9F3B) & 0xFFFFFFFF
+            tok_s = tok_s ^ (tok_s >> 16)
         mask_s = hash_active[:, s].view(1, 1, -1)
         step_acc = (acc * 1315423911 + tok_s) % table_size
         acc = torch.where(mask_s != 0, step_acc, acc)
@@ -101,8 +110,8 @@ def diff_v2_cancel_pytorch(attn: torch.Tensor, lam_logits: torch.Tensor) -> torc
     n_heads = q_heads // 2
     attn1 = attn[:, 0::2]
     attn2 = attn[:, 1::2]
-    lam = torch.sigmoid(lam_logits).to(attn.dtype).transpose(1, 2).unsqueeze(-1)
-    return (attn1 - lam * attn2).transpose(1, 2).contiguous().view(bsz, seq_len, n_heads * head_dim)
+    lam = torch.sigmoid(lam_logits.float()).transpose(1, 2).unsqueeze(-1)
+    return (attn1 - lam * attn2).to(attn.dtype).transpose(1, 2).contiguous().view(bsz, seq_len, n_heads * head_dim)
 
 
 # ===========================================================================
@@ -154,21 +163,20 @@ if HAS_TRITON:
             _sinkhorn_4x4_fwd_kernel[(triton.cdiv(n_mats, block_m),)](
                 flat, out, n_mats, NUM_ITERS=num_iters, BLOCK_M=block_m
             )
-            ctx.save_for_backward(out)
-            ctx.orig_dtype = orig_dtype
+            ctx.save_for_backward(logits)
+            ctx.num_iters = num_iters
             return out.view(orig_shape).to(orig_dtype)
 
         @staticmethod
         def backward(ctx, grad_out: torch.Tensor):
-            (m,) = ctx.saved_tensors
-            orig_shape = grad_out.shape
-            g = grad_out.float().reshape(-1, 4, 4)
-            a = torch.zeros((g.shape[0], 4, 1), device=g.device, dtype=torch.float32)
-            b = torch.zeros((g.shape[0], 1, 4), device=g.device, dtype=torch.float32)
-            for _ in range(8):
-                a = (m * (g - b)).sum(dim=2, keepdim=True)
-                b = (m * (g - a)).sum(dim=1, keepdim=True)
-            return (m * (g - a - b)).view(orig_shape).to(ctx.orig_dtype), None
+            # Replay the actual column/row normalizations, including the final
+            # row renormalization. A fixed-point VJP is inaccurate near identity.
+            (logits,) = ctx.saved_tensors
+            higher_order = torch.is_grad_enabled()
+            with torch.enable_grad():
+                m = sinkhorn_knopp_pytorch(logits, ctx.num_iters)
+                (grad,) = torch.autograd.grad(m, logits, grad_out, create_graph=higher_order)
+            return grad, None
 
     # --- Kernel 2: Fused 4-Stream Birkhoff Mix + Scatter (1 HBM pass!) ---
     @triton.jit
@@ -214,7 +222,7 @@ if HAS_TRITON:
             x_c = x_streams.contiguous()
             y_c = sublayer_out.to(x_c.dtype).contiguous()
             hp_c = h_post.to(x_c.dtype).contiguous()
-            hr_c = h_res.to(x_c.dtype).contiguous()
+            hr_c = h_res.contiguous()
             out = torch.empty_like(x_c)
             block_d = 128
             grid = (n_tok, triton.cdiv(d, block_d))
@@ -227,12 +235,13 @@ if HAS_TRITON:
         def backward(ctx, grad_out):
             x_c, y_c, hp_c, hr_c = ctx.saved_tensors
             y_dt, hp_dt, hr_dt = ctx.orig_dtypes
-            g = grad_out.to(x_c.dtype)
-            # Exact analytical backward via fast batched matmuls
-            dx = torch.matmul(hr_c.transpose(-2, -1), g)
-            dy = torch.matmul(hp_c.unsqueeze(-2), g).squeeze(-2).to(y_dt)
-            dh_post = (g * y_c.unsqueeze(-2)).sum(dim=-1).to(hp_dt)
-            dh_res = torch.matmul(g, x_c.transpose(-2, -1)).to(hr_dt)
+            # Match the FP32 arithmetic of the fused forward even under AMP.
+            with torch.autocast("cuda", enabled=False):
+                g = grad_out.float()
+                dx = (hr_c.float().transpose(-2, -1) @ g).to(x_c.dtype)
+                dy = (hp_c.float().unsqueeze(-2) @ g).squeeze(-2).to(y_dt)
+                dh_post = (g * y_c.float().unsqueeze(-2)).sum(dim=-1).to(hp_dt)
+                dh_res = (g @ x_c.float().transpose(-2, -1)).to(hr_dt)
             return dx, dy, dh_post, dh_res
 
     # --- Kernel 3: Fused Multi-Head Causal Engram Prime Rolling Hasher ---
@@ -263,8 +272,10 @@ if HAS_TRITON:
                 mult = tl.load(mults_ptr + h_id * MAX_ORDER + s)
                 src_t = t_offs - s
                 valid = t_mask & (src_t >= 0)
-                c_val = tl.load(canon_ptr + b_id * T + tl.maximum(src_t, 0), mask=valid, other=0)
-                comb = acc * 1315423911 + (c_val + 1) * mult
+                c_val = tl.load(canon_ptr + b_id * T + tl.maximum(src_t, 0), mask=valid, other=-1)
+                tok = ((c_val + 1) * mult) & 0xFFFFFFFF
+                tok = ((tok ^ (tok >> 16)) * 0x45D9F3B) & 0xFFFFFFFF
+                comb = acc * 1315423911 + (tok ^ (tok >> 16))
                 # Euclidean non-negative modulo matching PyTorch int64 `%`
                 rem = comb % TABLE_SIZE
                 acc = tl.where(rem < 0, rem + TABLE_SIZE, rem)
@@ -320,7 +331,7 @@ if HAS_TRITON:
             bsz, q_heads, seq_len, head_dim = a_c.shape
             n_heads = q_heads // 2
             g = grad_out.to(a_c.dtype).view(bsz, seq_len, n_heads, head_dim).transpose(1, 2)  # [B, H, T, Dh]
-            lam = torch.sigmoid(l_c.float()).to(a_c.dtype).transpose(1, 2).unsqueeze(-1)  # [B, H, T, 1]
+            lam = torch.sigmoid(l_c.float()).transpose(1, 2).unsqueeze(-1)  # [B, H, T, 1]
 
             grad_attn = torch.empty_like(a_c)
             grad_attn[:, 0::2] = g
@@ -338,7 +349,11 @@ if HAS_TRITON:
 # ===========================================================================
 
 def fast_sinkhorn_knopp(logits: torch.Tensor, num_iters: int = 15, eps: float = 1e-8) -> torch.Tensor:
-    if HAS_TRITON and logits.is_cuda and logits.shape[-2:] == (4, 4) and not torch.compiler.is_compiling():
+    if (
+        HAS_TRITON and logits.is_cuda and logits.shape[-2:] == (4, 4)
+        and logits.dtype != torch.float64 and logits.numel() > 0
+        and eps == 1e-8 and num_iters >= 1 and not torch.compiler.is_compiling()
+    ):
         return _TritonSinkhorn4x4Fn.apply(logits, num_iters)
     return sinkhorn_knopp_pytorch(logits, num_iters=num_iters, eps=eps)
 
@@ -365,8 +380,9 @@ def fast_engram_hash(
     hash_active: torch.Tensor,
     head_offsets: torch.Tensor,
     table_size: int,
+    hash_version: int = 2,
 ) -> torch.Tensor:
-    if HAS_TRITON and canon.is_cuda and not torch.compiler.is_compiling():
+    if hash_version == 2 and HAS_TRITON and canon.is_cuda and not torch.compiler.is_compiling():
         bsz, seq_len = canon.shape
         total_heads, max_order = hash_mults.shape
         out = torch.empty((bsz, seq_len, total_heads), device=canon.device, dtype=torch.int64)
@@ -385,7 +401,7 @@ def fast_engram_hash(
             BLOCK_T=block_t,
         )
         return out
-    return engram_hash_pytorch(canon, hash_mults, hash_active, head_offsets, table_size)
+    return engram_hash_pytorch(canon, hash_mults, hash_active, head_offsets, table_size, hash_version)
 
 
 def fast_diff_v2_cancel(attn: torch.Tensor, lam_logits: torch.Tensor) -> torch.Tensor:

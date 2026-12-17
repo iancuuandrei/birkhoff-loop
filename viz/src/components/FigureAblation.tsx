@@ -27,7 +27,7 @@ export const FigureAblation: React.FC<Props> = ({ exportMode = false }) => {
     {
       id: "A3",
       title: "Naive 16-layer loop",
-      sub: "154M params · weight sharing only",
+      sub: "154M params · shared core + AttnRes",
       ppl: a3.eval_ppl,
       pct: 0,
       note: "0% · baseline loop",
@@ -47,10 +47,10 @@ export const FigureAblation: React.FC<Props> = ({ exportMode = false }) => {
     {
       id: "A5",
       title: "+ O(1) N-gram memory",
-      sub: "Birkhoff-Loop · +27.5M table",
+      sub: "Birkhoff-Loop · +27.5M memory",
       ppl: a5.eval_ppl,
       pct: Math.round(pctClosed(a5.eval_ppl)), // 106%
-      note: "106% · beats 32L",
+      note: "106% observed",
       accent: true,
       barColor: "#1E3CEB",
     },
@@ -91,10 +91,9 @@ export const FigureAblation: React.FC<Props> = ({ exportMode = false }) => {
     >
       <div>
         <header className="sheet-header" style={{ marginBottom: 30 }}>
-          <h1 className="sheet-title">16 layers that match 32.</h1>
+          <h1 className="sheet-title">32 logical layers from 16 physical layers</h1>
           <p className="sheet-subtitle">
-            Reusing 8 middle layers 3 times cuts Transformer backbone weights by 40% while beating
-            a 264M-parameter 32-layer model on FineWeb10B (1B tokens · RTX PRO 6000)
+            Archived FineWeb10B runs at 1B tokens · 30% fewer total parameters · 40% fewer backbone weights
           </p>
         </header>
 
@@ -153,7 +152,7 @@ export const FigureAblation: React.FC<Props> = ({ exportMode = false }) => {
                 Naive loop (29.33)
               </text>
               <text x={gx0 + gxW} y={280} textAnchor="end" fontSize={11} fontWeight={600} fill="#1E3CEB">
-                Better accuracy →
+                Lower PPL →
               </text>
 
               {/* 3 Left-to-Right Progress Bars */}
@@ -252,16 +251,16 @@ export const FigureAblation: React.FC<Props> = ({ exportMode = false }) => {
                 paddingTop: 12,
               }}
             >
-              <strong style={{ color: "#111111", fontWeight: 600 }}>Statistical check:</strong>{" "}
-              10,000-replicate paired bootstrap confirms{" "}
-              <span style={{ color: "#1E3CEB", fontWeight: 600 }}>-0.0282 loss</span> vs. naive
-              loop (p &lt; 0.0001) and parity vs. 32-layer dense (-0.0015, p = 0.35).
+              <strong style={{ color: "#111111", fontWeight: 600 }}>Archived estimates.</strong>{" "}
+              Full vs. looped{" "}
+              <span style={{ color: "#1E3CEB", fontWeight: 600 }}>−0.0282 nats</span>. Full vs. dense 32L gave −0.0015 nats
+              with a 95% block interval of [−0.0044, +0.0034].
             </p>
           </div>
 
           {/* RIGHT PANEL: Proportional Parameter Footprint (Standard 32L vs Birkhoff-Loop) */}
           <div>
-            <h2 className="section-heading">Same 32-layer quality, 40% smaller backbone</h2>
+            <h2 className="section-heading">The looped backbone uses 40% fewer weights</h2>
             <p className="section-caption">
               Stored parameters (millions) · Birkhoff-Loop replaces 16 deep layers with 3x looping + O(1) lookup
             </p>
@@ -272,7 +271,7 @@ export const FigureAblation: React.FC<Props> = ({ exportMode = false }) => {
                 Standard 32-layer Transformer
               </text>
               <text x={0} y={46} fontSize={12} fill="#666662">
-                32 unique physical layers · 28.56 PPL · 3.3519 eval loss · 1.1186 BPB
+                32 unique physical layers · 28.56 PPL · 3.3519 eval loss
               </text>
 
               <rect
@@ -318,7 +317,7 @@ export const FigureAblation: React.FC<Props> = ({ exportMode = false }) => {
                 Birkhoff-Loop (Full)
               </text>
               <text x={0} y={172} fontSize={12} fill="#1E3CEB" fontWeight={500}>
-                16 physical layers (32 logical passes) · 28.51 PPL · 3.3504 eval loss · 1.1172 BPB
+                16 physical layers (32 logical passes) · 28.51 PPL · 3.3504 eval loss
               </text>
 
               {/* Cobalt Backbone Bar (157.3M) */}
@@ -367,7 +366,7 @@ export const FigureAblation: React.FC<Props> = ({ exportMode = false }) => {
                 fontWeight={700}
                 fill="#1E3CEB"
               >
-                27M
+                27.5M
               </text>
 
               {/* Saved Space Callout Bracket between 184.8M and 264.1M */}
@@ -414,7 +413,7 @@ export const FigureAblation: React.FC<Props> = ({ exportMode = false }) => {
                 fontSize={11.5}
                 fill="#3C3E45"
               >
-                27.5M O(1) N-gram lookup table (no matrix multiplies · +0.3% step time)
+                27.5M Engram parameters including tables, projections and gates
               </text>
             </svg>
 
@@ -428,9 +427,9 @@ export const FigureAblation: React.FC<Props> = ({ exportMode = false }) => {
                 paddingTop: 12,
               }}
             >
-              <strong style={{ color: "#111111", fontWeight: 600 }}>Honest scope note:</strong>{" "}
-              A shallow 16-layer dense model trained on 2x more tokens (2B, iso-FLOPs) still wins
-              at 27.15 PPL · see Figure 2 for the data vs. depth trade-off.
+              <strong style={{ color: "#111111", fontWeight: 600 }}>Token budgets.</strong>{" "}
+              The shallow dense model reached 27.15 PPL with twice as many tokens (2B).
+              Training compute differed across models.
             </p>
           </div>
         </div>
@@ -447,13 +446,13 @@ export const FigureAblation: React.FC<Props> = ({ exportMode = false }) => {
         <div className="stat-item">
           <p className="stat-number">106%</p>
           <p className="stat-desc">
-            of the naive-looping quality gap closed · 52% from Birkhoff routing, 54% from N-gram memory
+            of the gap closed using rounded PPL values across the three looped runs
           </p>
         </div>
         <div className="stat-item">
           <p className="stat-number">28.51 PPL</p>
           <p className="stat-desc">
-            edges out 264M 32-layer dense (28.56 PPL · 1.1172 vs. 1.1186 UTF-8 bits/byte)
+            compared with 28.56 PPL for dense 32L on the same evaluation sample
           </p>
         </div>
       </div>

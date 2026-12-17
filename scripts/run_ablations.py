@@ -1,4 +1,4 @@
-"""Launch the strict 5-way iso-FLOPs Birkhoff-Loop ablation ladder and print a summary table."""
+"""Launch the 5-way Birkhoff-Loop ablation ladder and print a summary table."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ ABLATION_ORDER = [
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run 5-way iso-FLOPs Birkhoff-Loop ablation suite.")
+    parser = argparse.ArgumentParser(description="Run 5-way Birkhoff-Loop ablation suite.")
     parser.add_argument("--data-dir", type=str, default="data/fineweb10B")
     parser.add_argument("--out-root", type=str, default="runs/ablations")
     parser.add_argument("--tokens", type=int, default=2_000_000_000, help="Base token budget (16L baseline gets 2x)")
@@ -35,7 +35,7 @@ def main() -> None:
         cfg = get_preset(name)
         cfg.data_dir = args.data_dir
         cfg.out_dir = str(Path(args.out_root) / cfg.run_name)
-        # Iso-params 16L dense model trains for 2x tokens to match 32-visit active FLOPs
+        # The shallow baseline trains for twice as many tokens. Compute is estimated separately.
         cfg.total_tokens = args.tokens * (2 if name == "baseline-dense-16l" else 1)
         cfg.use_fp8 = args.fp8
         if args.no_compile:

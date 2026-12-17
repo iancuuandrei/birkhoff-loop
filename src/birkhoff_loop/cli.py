@@ -29,7 +29,7 @@ def main_download() -> None:
 
 
 def main_train() -> None:
-    parser = argparse.ArgumentParser(description="Train Birkhoff-Loop or iso-FLOPs baseline preset.")
+    parser = argparse.ArgumentParser(description="Train Birkhoff-Loop or baseline preset.")
     parser.add_argument("--preset", type=str, default="ablation-full", choices=list_presets())
     parser.add_argument("--out-dir", type=str, default=None)
     parser.add_argument("--data-dir", type=str, default=None)
@@ -111,7 +111,7 @@ def main_eval() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, _ = load_checkpoint(args.checkpoint, device=device)
     model.eval()
-    report: dict[str, object] = {"param_summary": model.param_summary()}
+    report: dict[str, object] = {"param_summary": model.param_summary(args.seq_len)}
 
     val_pattern = str(Path(args.data_dir) / "fineweb_val_*.bin")
     try:

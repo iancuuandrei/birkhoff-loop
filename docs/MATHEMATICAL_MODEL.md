@@ -1,211 +1,148 @@
-# Mathematical Model — Birkhoff-Loop
+# Mathematical model
 
-This document specifies the formal equations, stability invariants, optimization geometry, and evaluation metrics implemented in `birkhoff-loop`.
+This document describes the corrected implementation. [The archived experiments](../results/RESULTS_REPORT.md) used the earlier training objective, hash function and metrics.
 
----
+## 1. Embeddings and loop depth
 
-## 1. Scaled Embeddings, `SmearGate`, & Looped Depth Decoupling
+For width $D$, the default embedding is $e_t=\operatorname{RMSNorm}(\sqrt D\,E[x_t])$. The causal smear adds $\sigma(w_s^\top e_{t,1:r}+b_s)e_{t-1}$, with $r=\min(12,D)$ and a zero predecessor at the start of an uncached sequence. The result is copied into each of $n$ streams. Without mHC there is one stream.
 
-Given an input token sequence $`x = (x_1, \dots, x_T) \in \{0, \dots, V - 1\}^T`$, token embeddings undergo scaled RMS normalization (`use_embed_norm=True`) followed by a causal 1-token `SmearGate`:
-
-```math
-h_{\mathrm{emb}} = \mathrm{RMSNorm}\!\left(\sqrt{D} \cdot E(x)\right), \qquad
-h^{(0)}_t = h_{\mathrm{emb}, t} + \sigma\!\big(W_s \, h_{\mathrm{emb}, t, :12}\big) \odot h_{\mathrm{emb}, t-1}
-```
-
-The sequence is then lifted into $`n`$ parallel residual streams ($`n = 4`$ when `use_mhc=True`, else $`n = 1`$):
+There are $L_{\rm pre}+L_{\rm core}+L_{\rm coda}$ physical layers. With $K$ core passes, there are $L_{\rm pre}+K L_{\rm core}+L_{\rm coda}$ logical visits. At each core entry the model adds the following vector to each stream.
 
 ```math
-\mathbf{X}^{(0)} = \mathbf{1}_n \otimes h^{(0)} \in \mathbb{R}^{B \times T \times n \times D}
+W_{\rm up}^{(p)}\operatorname{SiLU}
+\left(W_{\rm down}^{(p)}\operatorname{RMSNorm}(\bar h)\right)+b_{\rm up}^{(p)}+e^{(p)}
 ```
 
-The network partitions $`L_{\mathrm{phys}} = L_{\mathrm{pre}} + L_{\mathrm{core}} + L_{\mathrm{coda}}`$ physical Transformer layers into $`L_{\mathrm{log}} = L_{\mathrm{pre}} + K \cdot L_{\mathrm{core}} + L_{\mathrm{coda}}`$ logical visits (default `4 + 8×3 + 4 = 32` visits from 16 physical layers). At the entry of each core pass $`p \in \{0, \dots, K - 1\}`$, a low-rank (`rank = 64`) cross-loop message gate conditions the shared weights on both pass identity and the prior pass summary $`\bar{h}_{\mathrm{prev}}`$:
+The first summary is the current stream mean. Subsequent summaries are the preceding core outputs averaged over streams. The up projection, bias and pass embedding start at zero. Extra passes reuse the last trained gate. Every logical visit has its own KV and convolution history. A populated `PassCache` is tied to one schedule.
+
+## 2. Birkhoff routing and its stability bound
+
+At a single token write the state as $X\in\mathbb R^{n\times D}$. A fused linear map of $\operatorname{RMSNorm}(\operatorname{vec}(X))$ produces three sets of features $u,v,z$. Define
 
 ```math
-\mathbf{X} \leftarrow \mathbf{X} + \mathbf{1}_n \otimes \Big( W_{\mathrm{up}}^{(p)} \, \mathrm{SiLU}\!\big(W_{\mathrm{down}}^{(p)} \, \mathrm{RMSNorm}(\bar{h}_{\mathrm{prev}})\big) + e^{(p)} \Big)
+a=\sigma(\alpha_a u+b_a),\qquad b=2\sigma(\alpha_b v+b_b),\qquad
+w=\operatorname{softmax}(\alpha_z z+b_z).
 ```
 
-Both $`W_{\mathrm{up}}^{(p)}`$ and $`e^{(p)}`$ are zero-initialized so Pass $`p`$ starts from an exact identity handoff.
-
----
-
-## 2. Birkhoff `mHC-lite` (`arXiv:2601.05732`) & Peri-Norm
-
-Unconstrained Hyper-Connections (HC) widen residuals into $`n`$ streams with arbitrary learned mixing matrices $`H_{\mathrm{res}}^{(\ell)} \in \mathbb{R}^{n \times n}`$; across $`L_{\mathrm{log}} = 32`$ visits, the product $`\prod_{\ell} H_{\mathrm{res}}^{(\ell)}`$ can amplify activations by more than $`10^3\times`$.
-
-Each sublayer $`\mathcal{F}`$ maps the flattened normalized multi-stream state $`\tilde{x} = \mathrm{RMSNorm}(\mathrm{vec}(\mathbf{X})) \in \mathbb{R}^{B \times T \times nD}`$ via a single fused projection $`\Phi_{\mathrm{all}}`$:
+In `bvn` mode, let $P_k$ enumerate every permutation matrix, starting at the identity. There are 24 for $n=4$. The identity bias is 0 and all other biases are −8. This favors the identity without making the initial routing exactly equal to it.
 
 ```math
-H_{\mathrm{pre}} = \sigma(\alpha_{\mathrm{pre}} \Phi_{\mathrm{pre}} \tilde{x} + b_{\mathrm{pre}}) \in (0, 1)^n, \qquad
-H_{\mathrm{post}} = 2\sigma(\alpha_{\mathrm{post}} \Phi_{\mathrm{post}} \tilde{x} + b_{\mathrm{post}}) \in (0, 2)^n
+M=\sum_{k=1}^{n!}w_kP_k,\qquad
+M_{ij}=\sum_{k:\,P_{k,ij}=1}w_k.
 ```
 
-We constrain $`H_{\mathrm{res}}`$ to the Birkhoff polytope of doubly stochastic matrices:
+The implementation sums the $(n-1)!$ relevant probabilities for each entry in FP32, even under autocast. The fused and reference stream writes keep the matrix in FP32 and return the stream dtype. A rounded output can still incur FP16 or BF16 error.
+
+**Proof for the linear mixer.** In real arithmetic $M$ is entrywise nonnegative and both $M\mathbf1$ and $M^\top\mathbf1$ equal $\mathbf1$. For any $U$, permutation preserves Frobenius norm, hence
 
 ```math
-\mathcal{B}_n = \left\{ M \in \mathbb{R}_{\ge 0}^{n \times n} \;\middle|\; M \mathbf{1} = \mathbf{1},\; M^\top \mathbf{1} = \mathbf{1} \right\}
+\|MU\|_F\leq \sum_k w_k\|P_kU\|_F=\|U\|_F.
 ```
 
-### Default: Exact `mHC-lite` (`mode="bvn"`, `arXiv:2601.05732`)
-
-By the Birkhoff–von Neumann theorem, every matrix in $`\mathcal{B}_n`$ is a convex combination of the $`n!`$ permutation matrices. For $`n = 4`$, we parameterize $`H_{\mathrm{res}}`$ directly over all $`4! = 24`$ permutation matrices $`\{P_1, \dots, P_{24}\}`$ (with $`P_1 = I_4`$):
+The spectral norm is exactly 1 because $M$ fixes the all-ones vector. Products of such matrices preserve nonnegativity and both unit marginals, and obey the same bound. These statements concern the realized linear mix. The normalized sublayer with input $a^\top X$ produces $y$, and the actual write is
 
 ```math
-H_{\mathrm{res}} = \sum_{k=1}^{24} \mathrm{softmax}\!\left(\alpha_{\mathrm{res}} \Phi_{\mathrm{res}} \tilde{x} + b_{\mathrm{res}}\right)_k \, P_k
+X'=M(X)X+b(X)y(X)^\top,\qquad
+\|X'\|_F\leq \|X\|_F+2\sqrt n\,\|y\|_2.
 ```
 
-Initialized with $`b_{\mathrm{res}, 1} = 0.0`$ (identity) and $`b_{\mathrm{res}, k > 1} = -8.0`$, this yields exact $`< 10^{-6}`$ doubly stochastic error in one matmul with zero finite-Sinkhorn approximation gap.
+For post-RMSNorm with gain $\gamma$ and positive epsilon, $\|y\|_2\leq\sqrt D\|\gamma\|_\infty$. This bounds an individual addition at fixed gains. Additions can accumulate, gains can change, and the differential includes $(dM)X$, $(db)y^\top$ and $b(dy)^\top$. There is no depth-independent activation or gradient bound from the mixer alone. In particular, identical all-ones streams with unit post-gates and an all-ones update double their norm.
 
-### Ablation Option: Sinkhorn `mHC` (`mode="sinkhorn"`, `arXiv:2512.24880`)
+### Finite Sinkhorn ablation
 
-Fused Triton `fp32` log-domain Sinkhorn–Knopp iterations:
+Start at the matrix of logits $Z$. Each iteration first normalizes columns, then rows.
 
 ```math
-\log M^{(t + 1/2)} = \log M^{(t)} - \mathrm{logsumexp}_{\mathrm{col}}\!\left(\log M^{(t)}\right), \qquad
-\log M^{(t + 1)} = \log M^{(t + 1/2)} - \mathrm{logsumexp}_{\mathrm{row}}\!\left(\log M^{(t + 1/2)}\right)
+C_{ij}=Z_{ij}-\log\sum_r e^{Z_{rj}},\qquad
+Z'_{ij}=C_{ij}-\log\sum_s e^{C_{is}}.
 ```
 
-### Peri-Norm (`use_peri_norm=True`)
+After the specified positive number of iterations, exponentiate and divide by the row sum floored at `eps`. At the default epsilon the row sums are near one. Columns can still have residual error, so the exact Birkhoff bound need not hold. For a log-normalization $u=x-\operatorname{LSE}(x)$ the reverse map sends $g$ to $g-\operatorname{softmax}(x)\sum_i g_i$. Eager Triton replays the finite PyTorch computation in backward, including final renormalization. It trades recomputation for the derivative of the actual iteration. The default BvN path never calls this solver.
 
-Every attention and FFN/MoE sublayer $`\mathcal{F}`$ applies both pre-normalization and post-normalization before scattering into the multi-stream residual:
+## 3. Routing across depth
+
+The first boundary records one completed block. At later boundaries the model attends over at most $W$ completed block outputs, including the newest one. Zero window means full history. For each token, stream and subspace head $h$ of width $d_h$, keys are obtained by normalizing each full-width source before splitting it into heads.
 
 ```math
-h_{\mathrm{in}} = \sum_{i=1}^{n} H_{\mathrm{pre}, i} \mathbf{X}_i, \qquad
-\tilde{y} = \mathrm{Norm}_{\mathrm{post}}\!\big(\mathcal{F}(\mathrm{Norm}_{\mathrm{pre}}(h_{\mathrm{in}}))\big), \qquad
-\mathbf{X}'_i = \sum_{j=1}^{n} H_{\mathrm{res}, ij} \mathbf{X}_j + H_{\mathrm{post}, i} \tilde{y}
+p_j^{(h)}=\operatorname{softmax}_j\left(
+\frac{\langle w^{(h)},K_j^{(h)}\rangle}{\sqrt{d_h}}-
+\operatorname{softplus}(\rho_h)(m-j)\right),\qquad
+Y^{(h)}=\sum_j p_j^{(h)}V_j^{(h)}.
 ```
 
-### Stability Guarantees
+Here $m$ indexes the newest source. Zero pseudo-queries give uniform weights only with decay disabled. The default $\rho_h=-4$ gives a small recency preference. New models allocate modules only for boundaries with at least two sources. Extra passes reuse the last available module. The window bounds the number of sources per depth attention operation. KV memory still grows with the number of logical visits.
 
-1. **Spectral Bound:** Every $`M \in \mathcal{B}_n`$ satisfies $`\|M\|_2 \le 1`$.
-2. **Compositional Closure:** $`\prod_{\ell=1}^{L_{\mathrm{log}}} H_{\mathrm{res}}^{(\ell)} \in \mathcal{B}_n`$ for arbitrary loop depth $`K`$.
-3. **Bounded Per-Visit Deltas:** Post-sublayer normalization caps $`\|\tilde{y}\|_2`$ uniformly across all 32 logical visits, keeping activation norms bounded during training and test-time loop sweeps ($`K = 1 \dots 5`$).
+## 4. Conditional n-gram memory
 
----
-
-## 3. Multi-Head Loop-Native Attention Residuals (`MHAR` + `InfiLoop` + `ARLoop`)
-
-Combining `Block AttnRes` (`arXiv:2603.15031`), Multi-Head Attention Residuals (`MHAR`), `InfiLoop` temporal decay (`arXiv:2610.14191`), and `ARLoop` sliding depth windows (`arXiv:2611.05234`):
-
-At block boundary $`m`$, let $`\mathbf{V}`$ stack the most recent $`W`$ depth sources (default $`W = 4`$) and $`\mathbf{K} = \mathrm{RMSNorm}(\mathbf{V})`$. Splitting width $`D`$ into $`H`$ independent subspace heads with zero-initialized pseudo-queries $`\mathbf{w}_m^{(h)} \in \mathbb{R}^{D/H}`$ (zero extra parameters over $`H = 1`$) and learned per-head decay $`\gamma_h = \mathrm{softplus}(\rho_h) \ge 0`$:
+For each token the canonical map optionally merges normalized token surfaces. Each head reads a causal window from newest to oldest. In routing version 2 a missing token has ID −1, distinct from real ID 0. For ID $c$ and the head- and offset-specific multiplier $m$, compute $u=(c+1)m\bmod 2^{32}$. Set $v=((u\mathbin{\mathrm{xor}}(u\gg16))\cdot\mathtt{0x45D9F3B})\bmod 2^{32}$. The accumulator starts at zero and updates as
 
 ```math
-\alpha_{j \to m}^{(h)} = \mathrm{softmax}_j\!\left( \frac{\langle \mathbf{w}_m^{(h)}, \mathbf{K}_j^{(h)} \rangle}{\sqrt{D / H}} - \gamma_h \cdot (m - j) \right), \qquad
-\mathbf{X}_{\mathrm{out}}^{(h)} = \sum_{j} \alpha_{j \to m}^{(h)} \mathbf{V}_j^{(h)}
+A\leftarrow(1315423911A+(v\mathbin{\mathrm{xor}}(v\gg16)))\bmod S.
 ```
 
----
+Head offsets select disjoint regions of the embedding table. Mixing before the reduction removes the automatic alias of $c$ and $c+S$ in the old linear hash. Finite tables still permit collisions. With fixed orders and heads the lookup cost per token is constant in sequence length. The complete module also uses projections and a depthwise convolution.
 
-## 4. DeepSeek `Engram`: O(1) Causal Conditional Memory (`arXiv:2601.07372`)
-
-To prevent the looped core from spending reasoning passes on static $`N`$-gram memorization, `Engram` injects deterministic lookup memory at early logical visits (default visits 1 and 3):
-
-1. **Tokenizer-Agnostic Surface Canonicalization:** Token IDs from any configured tokenizer (`gpt2`, `SmolLM2`, `Dolma2`, etc.) are mapped via a deterministic NFKC + lowercase + strip lookup table $`\tilde{x}_t = \mathrm{Canon}(x_t)`$, increasing semantic density by ~20–23%.
-2. **Strictly Causal Multi-Head Prime Hashing:** For $`N`$-gram orders $`o \in \{2, 3\}`$ and $`H`$ parallel heads, left-padded causal windows $`(\tilde{x}_{t - o + 1}, \dots, \tilde{x}_t)`$ are hashed with distinct odd primes modulo a prime table size $`S`$ into a single contiguous mega-table $`\mathbf{E} \in \mathbb{R}^{(|\mathcal{O}| H S) \times d_h}`$, producing $`z_t \in \mathbb{R}^{|\mathcal{O}| H d_h}`$ in **one GPU gather**.
-3. **Silent-Start Context Gate:**
+For concatenated lookup vector $z$, let $(k,v)=W_{kv}z$. The injected update is
 
 ```math
-k_t, v_t = W_{kv} z_t, \qquad
-\alpha_t = \sigma\!\left(\frac{\langle \mathrm{RMSNorm}(h_t), \mathrm{RMSNorm}(k_t) \rangle}{\sqrt{D}} + b_g\right)
+\alpha=\sigma\left(\langle\operatorname{RMSNorm}(h),\operatorname{RMSNorm}(k)\rangle/\sqrt D+b_g\right),\qquad
+\Delta h=W_o\operatorname{SiLU}\left(\alpha v+\operatorname{Conv}_{\rm causal}(\alpha v)\right).
 ```
+
+The zero output projection makes the initial injection zero. Checkpoints with no routing version load the original linear hash, padding convention and depth-module numbering. Changing the hash on a trained table would silently change its meaning.
+
+## 5. Attention, clipping and experts
+
+DIFF V2 runs causal grouped-query attention with twice as many query heads as output heads. Interleaved pairs share a KV group and combine as $A_{2h}-\sigma(\lambda_h(x))A_{2h+1}$ before the output projection. Optional Q/K RMSNorm runs before RoPE. The value residual mixes current projected values with the first visit's values via a learned per-KV-head sigmoid gate.
+
+The clipping statistic uses post-RoPE norms. With $g(h)$ the KV group of query head $h$, compute
 
 ```math
-\Delta h_t = W_{\mathrm{out}} \, \mathrm{SiLU}\!\big(\mathrm{CausalConv4}(\alpha_t v_t)\big)
+B=\max_{b,h,t}\frac{\|q_{bht}\|_2\max_{s\leq t}\|k_{b,g(h),s}\|_2}{\sqrt{d_h}}.
 ```
 
-Initialized with $`b_g = -3.0`$ and $`W_{\mathrm{out}} = \mathbf{0}`$ so `Engram` starts completely silent.
+Cauchy–Schwarz bounds the absolute causal logits by $B$. Each physical attention module accumulates its maximum across visits and microbatches. For threshold $\tau>0$ define $\eta=\tau/\max(\tau,B)$. After the optimizer update, scale Q and K normalization gains by $\eta^\alpha$ and $\eta^{1-\alpha}$ respectively. With QK normalization disabled, scale the corresponding projection rows. Values are untouched. For the same projections and inputs this rescales scores by $\eta$. The bound can be conservative and cannot guarantee a cap on future batches. Step-local statistics are cleared even on a skipped step.
 
----
+The optional Derf transform is $\gamma\odot\operatorname{erf}(\alpha x+s)+\beta$. A sparse MoE selects the top $k$ entries of $\operatorname{softmax}(r)+b$ and applies a softmax over the selected original logits $r$. This avoids dividing by tiny global probability mass. After an accepted step the load bias shifts by a clipped sign update toward equal assignment counts.
 
-## 5. `DIFF V2` Attention, `Canon-4`, Value Residuals, & Sparse MoE
+## 6. Training objective
 
-### `DIFF V2` Attention
-
-Doubles query heads to $`2h`$ while preserving $`h_{kv}`$ KV heads so one native FlashAttention GQA kernel produces interleaved head pairs $`\mathrm{attn}_1 = \mathrm{attn}_{0::2}`$ and $`\mathrm{attn}_2 = \mathrm{attn}_{1::2}`$. With token- and head-specific projected $`\lambda(x)`$ and no per-head RMSNorm:
+Let $I$ be the set of supervised tokens, $N=\max(1,|I|)$ and $C_i$ the final post-coda cross-entropy. The main loss is
 
 ```math
-y = \big(\mathrm{attn}_1 - \sigma(\lambda(x)) \odot \mathrm{attn}_2\big) W_O
+\frac1N\sum_{i\in I}\left[C_i+\lambda_z(\log Z_i)^2\right],
+\qquad \frac{\partial L}{\partial z_{iv}}=
+\frac{p_{iv}(1+2\lambda_z\log Z_i)-\mathbf1[v=y_i]}N,\quad i\in I.
 ```
 
-Paired with first-layer value residual anchoring $`V_\ell = (1 - \sigma(g_\ell)) V_\ell + \sigma(g_\ell) V_0`$ and a 4-tap causal short convolution (`CausalShortConv`, `arXiv:2512.17351`).
+Evaluation disables all training penalties. Chunking retains token losses while limiting the size of each vocabulary projection. MTP combines the current hidden state with a detached embedding of the next target and predicts the following target. Both targets must be supervised. MTP is averaged over its own valid pairs. Empty masks contribute zero.
 
-### Normalization-Free `Derf` Option (`arXiv:2512.10938`)
-
-Toggleable $`\mathrm{Derf}(x) = \gamma \, \mathrm{erf}(\alpha x + s) + \beta`$ alongside native fused `F.rms_norm`.
-
-### Aux-Loss-Free Sparse MoE (`torch._grouped_mm`)
-
-Routes tokens via $`\mathrm{TopK}(\mathrm{softmax}(W_r x) + b_{\mathrm{exp}})`$, weights expert outputs using unbiased normalized router probabilities, computes expert histograms via static-shape `scatter_add_` (zero `torch.compile` graph breaks), and updates $`b_{\mathrm{exp}}`$ branchlessly once per macro optimizer step.
-
----
-
-## 6. Training Objectives, Zero-VRAM `z-loss`, Optimizer Geometry & SWA
-
-### Chunked Linear Cross-Entropy & Zero-VRAM `z-loss` (`losses.py`)
-
-Projects $`h_{\mathrm{final}}`$ in token chunks without materializing full $`[B \cdot T, V]`$ logits in HBM (~40–50% lower peak training VRAM). During training (`z_loss_weight = 1e-5`, disabled during eval), each chunk adds the log-partition stabilizer $`\alpha (\log Z)^2`$ where $`\log Z = \mathrm{logsumexp}(z)`$:
+For $K>1$, let $q_{pi}$ be the sigmoid hazard after intermediate pass $p$. Set $S_{1i}=1$, $p_{pi}=S_{pi}q_{pi}$ and $S_{p+1,i}=S_{pi}(1-q_{pi})$ for $p<K$. The last probability is $p_{Ki}=S_{Ki}$, so probabilities telescope to one. The early costs use the normalized core summaries and shared language head. The last cost is $C_i$, excluding the z-penalty. The additional loss is
 
 ```math
-\mathcal{L}(z, y) = \mathrm{CE}(z, y) + \alpha (\log Z)^2, \qquad
-\frac{\partial \mathcal{L}}{\partial z_v} = p_v \big(1 + 2\alpha \log Z\big) - \mathbb{I}(v = y)
+\frac1N\sum_{i\in I}\left[\lambda_e\sum_{p=1}^K p_{pi}C_{pi}
++\lambda_H\sum_{p=1}^K p_{pi}\log p_{pi}\right].
 ```
 
-### Multi-Token Prediction (`MTP`) & `Ouro` Adaptive Exit Gate (`arXiv:2510.25741`)
+This preserves the token correspondence between hazards and costs. The entropy term encourages dispersion. There is no explicit charge per unit of compute. Inference defaults to full depth. Setting `exit_threshold` in $(0,1]$ selects each token's first intermediate prediction whose cumulative exit probability reaches the threshold, falling back to the coda. Uncached inference can stop when all tokens have exited. Cached generation computes every depth to populate the history needed by future tokens.
 
-Adds a $`t + 2`$ auxiliary prediction head sharing `lm_head` plus a learned per-pass exit hazard $`q_p = \sigma(w_{\mathrm{exit}}^\top \mathrm{RMSNorm}(h^{(p)}))`$ yielding exit probabilities $`p_k = q_k \prod_{j < k} (1 - q_j)`$ with deep supervision and entropy regularization $`-\beta H(p)`$.
+## 7. Optimizer and cost accounting
 
-### `Dion3` Gram-NS (`arXiv:2608.11612`) + `NorMuon` + Cautious Weight Decay (`CWD`)
-
-Iterates Polar Express strictly in $`m \times m`$ Gram space:
+For a gradient matrix oriented so the shorter dimension comes first, set $X=G/(1.02\max(\|G\|_F,\epsilon))$, $R_0=XX^\top$, $Y_0=I$. The Gram iteration uses
 
 ```math
-M_i = a_i I + b_i G_i + c_i G_i^2, \qquad
-Y_{i+1} = M_i Y_i, \qquad
-G_{i+1} = M_i G_i M_i
+M_i=a_i I+b_iR_i+c_iR_i^2,\quad Y_{i+1}=M_iY_i,\quad R_{i+1}=M_iR_iM_i^\top.
 ```
 
-Then applies Frobenius-norm-preserving row-wise adaptive scaling (`NorMuon`):
+By induction $R_i=(Y_iX)(Y_iX)^\top$. In exact arithmetic $Y_kX$ equals the corresponding direct polynomial update. The five-step polynomial approximates the polar factor. NorMuon divides each row by the square root of its running mean square plus epsilon, then rescales the matrix to the original Frobenius norm with numerical floors. Cautious weight decay uses the mask $\mathbf1[U\odot W\geq0]$. The WSD schedule reaches its minimum on the last cooldown update. SWA averages accepted snapshots as $\theta_k=\theta_{k-1}+(\theta^{(k)}-\theta_{k-1})/k$.
 
-```math
-\mathcal{O}' = \frac{\mathcal{O}}{\sqrt{v_t} + \varepsilon}, \qquad
-\mathcal{O}_{\mathrm{final}} = \mathcal{O}' \cdot \frac{\|\mathcal{O}\|_F}{\|\mathcal{O}'\|_F}
-```
+`forward_flops_per_token(T)` estimates two FLOPs per multiply-add. Each visited linear projection contributes twice its weight size. Routed expert terms count only $k$ experts. Causal score and value products add $2(T+1)d_q$ per visit for total query width $d_q$. The estimate includes stream mixing, depth scores, convolution, Engram projections, cross-loop messages, auxiliary heads and vocabulary products. With MTP and exit supervision active, the vocabulary term is $2DV[1+(T-1)/T+(K-1)]$. A dense model omits the last term. Weight tying saves parameters while leaving these products in place.
 
-Decoupled weight decay is applied strictly on sign-aligned coordinates $`\mathbb{I}(\mathcal{O} \odot W \ge 0)`$ (`CWD`) alongside branchless QK-Clip. Single-GPU presets default to full-rank `dion_fraction = 1.0`.
+Training uses three times the forward estimate for forward plus two backward products. It excludes activation and chunk recomputation, optimizer work, padding, memory traffic, nonlinearities and most elementwise operations. This estimate cannot certify a hardware FLOP budget. Archived `flops_per_token` used six times visited layer parameters only.
 
-### `SkipStep` Guard & WSD Decay-Tail CPU SWA (`trainer.py`)
+## 8. Evaluation
 
-- **`SkipStep` Rolling Spike Guard:** Maintains exponential moving loss statistics $`(\mu_t, \sigma_t)`$; any step with non-finite loss/grad or $`\mathcal{L}_t > \mu_t + 4\sigma_t`$ (after 50 warmup steps) skips the optimizer update cleanly.
-- **CPU SWA Weight Averaging (`use_swa_decay=True`):** Averages snapshots on CPU (`0` extra GPU VRAM) over the low-LR final 40% of WSD cooldown:
-
-```math
-\theta_{\mathrm{SWA}}^{(k)} = \theta_{\mathrm{SWA}}^{(k-1)} + \frac{1}{k}\big(\theta^{(k)} - \theta_{\mathrm{SWA}}^{(k-1)}\big)
-```
-
----
-
-## 7. Evaluation Metrics & Interpretability
-
-### Tokenizer-Agnostic UTF-8 Bits-Per-Byte (`BPB`)
-
-Enables exact apples-to-apples comparison across `GPT-2` (`50k`), `SmolLM2` (`49k`), and `Dolma2` (`100k`, `allenai/olmicro-275m-base`) on identical held-out raw UTF-8 text:
-
-```math
-\mathrm{BPB} = \frac{\sum_{t} -\ln p(x_t \mid x_{<t})}{(\ln 2) \cdot N_{\mathrm{bytes}}}
-```
-
-### Chance-Centered Cloze-Formulation CORE Score
-
-Evaluates 6 completion-formulated (CF) benchmarks (`HellaSwag`, `PIQA`, `ARC-Easy`, `ARC-Challenge`, `WinoGrande`, `MMLU-Cloze`) with UTF-8 byte-length normalization and centers each task against its random-guessing floor $`c_i \in \{0.25, 0.50\}`$:
-
-```math
-\mathrm{CORE}_{\mathrm{centered}} = \frac{1}{|T|} \sum_{i \in T} \frac{\mathrm{acc}_{i} - c_i}{1 - c_i}
-```
-
-### 32-Visit Tuned Lens
-
-For each logical visit $`v \in \{0, \dots, L_{\mathrm{log}} - 1\}`$, trains a zero-initialized residual affine probe $`T_v(h_v) = h_v + W_v h_v + b_v`$ minimizing:
-
-```math
-\mathcal{L}_{\mathrm{lens}}(v) = \mathrm{KL}\!\Big(p_{\mathrm{final}} \;\Big\|\; \mathrm{softmax}\!\big(W_{\mathrm{lm}} \, \mathrm{Norm}(T_v(h_v))\big)\Big)
-```
+* **Bits per byte** divides total token NLL by $\ln(2)$ times the raw UTF-8 byte count. Each nonempty sample starts with a context marker so its first token is scored too. Each window scores at most the model context length of targets. Very long samples have truncated context at window boundaries. Pass `start_token_id` for custom encoders. Otherwise the scorer tries the bound tokenizer's EOT, model BOS/EOS, then zero for synthetic encoders.
+* **Multiple choice** scores every completion token and normalizes by completion bytes. The centered task score is $(a-c)/(1-c)$ where $a$ is normalized accuracy and $c$ is the mean reciprocal number of choices. The aggregate averages evaluated tasks. Compare aggregates only for identical task sets.
+* **Tuned lens** learns one affine residual probe per visit and averages $D_{\rm KL}(p_{\rm final}\Vert p_{\rm probe})$ over tokens, in nats. The vocabulary axis is summed.
+* **Paired comparison** requires matching tokenizers and sequence digests. The moving-block bootstrap reports a percentile interval for candidate minus baseline. With observed mean $d$, replicate means $d_b^*$ and $R$ draws, the approximate lower-tail test at null mean zero uses $(1+\#\{d_b^*-d\leq d\})/(R+1)$. The separate fraction of nonnegative draws is descriptive. These unadjusted estimates depend on block length, measure sequence variability for fixed checkpoints and exclude training-seed variation. A confidence interval containing zero establishes neither superiority nor equivalence.

@@ -25,7 +25,7 @@ export const FigureSocialPreview: React.FC = () => {
   const rows = [
     { name: "Naive 16L loop", ppl: a3.eval_ppl, pct: 0, col: "#C7C8CE", accent: false, note: "0% base" },
     { name: "+ Birkhoff", ppl: a4.eval_ppl, pct: pctOf(a4.eval_ppl), col: "#52545C", accent: false, note: "52% closed" },
-    { name: "Birkhoff-Loop", ppl: a5.eval_ppl, pct: pctOf(a5.eval_ppl), col: "#1E3CEB", accent: true, note: "106% · wins" },
+    { name: "Birkhoff-Loop", ppl: a5.eval_ppl, pct: pctOf(a5.eval_ppl), col: "#1E3CEB", accent: true, note: "106% closed" },
   ];
 
   // Mini backbone bar comparison below the gap chart
@@ -68,14 +68,14 @@ export const FigureSocialPreview: React.FC = () => {
               color: "#111111",
             }}
           >
-            16 layers that match 32.
+            16 layers, 32 visits.
             <br />
             40% smaller backbone.
           </h1>
 
           <p style={{ margin: 0, fontSize: 17, color: "#666662", lineHeight: 1.5, maxWidth: "46ch" }}>
-            Reusing 8 middle layers 3 times with exact 24-permutation Birkhoff routing and O(1)
-            N-gram memory beats a 264M-parameter 32-layer Transformer on equal data.
+            In the archived 1B-token runs, the loss difference from dense 32L was −0.0015 nats.
+            The 95% block interval included zero.
           </p>
         </div>
 
@@ -108,7 +108,7 @@ export const FigureSocialPreview: React.FC = () => {
               106%
             </div>
             <div style={{ fontSize: 13, color: "#666662", marginTop: 4 }}>
-              of naive-looping gap closed (p &lt; 10⁻⁴)
+              of the gap in rounded PPL
             </div>
           </div>
         </div>
@@ -125,7 +125,7 @@ export const FigureSocialPreview: React.FC = () => {
         }}
       >
         <div style={{ fontSize: 16, fontWeight: 600, letterSpacing: "-0.02em", marginBottom: 4 }}>
-          Recovering 32-layer accuracy
+          Perplexity relative to dense 32L
         </div>
         <div style={{ fontSize: 13, color: "#666662", marginBottom: 14 }}>
           Gap closed from naive loop to Dense 32L (longer bar = better)
@@ -208,7 +208,7 @@ export const FigureSocialPreview: React.FC = () => {
 
           {/* Birkhoff-Loop bar */}
           <text x={0} y={322} fontSize={12} fontWeight={600} fill="#111111">
-            Birkhoff-Loop (16L × 3)
+            Birkhoff-Loop (4 + 8×3 + 4)
           </text>
           <rect x={0} y={330} width={mapM(157.3)} height={24} rx={4} fill="#1E3CEB" />
           <rect
@@ -222,7 +222,7 @@ export const FigureSocialPreview: React.FC = () => {
             strokeWidth={1}
           />
           <text x={mapM(184.8) + 12} y={346} fontSize={12.5} fontWeight={700} fill="#1E3CEB">
-            157M + 27M lookup (-40% backbone)
+            157M + 27.5M Engram
           </text>
         </svg>
       </div>

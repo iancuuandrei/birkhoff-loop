@@ -40,7 +40,7 @@ class BlockAttnRes(nn.Module):
         self.use_infiloop_decay = use_infiloop_decay
 
         self.key_norm = RMSNorm(d_model, eps=norm_eps)
-        # Zero-initialized pseudo-query -> exact uniform depth routing at Step 0 (0 extra params vs H=1)
+        # Zero pseudo-query gives uniform initial routing only when decay is disabled.
         self.pseudo_query = nn.Parameter(torch.zeros(n_heads, self.head_dim))
 
         if use_infiloop_decay:

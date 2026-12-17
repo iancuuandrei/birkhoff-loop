@@ -21,7 +21,7 @@ from torch.utils.checkpoint import checkpoint
 from ..config import ModelConfig
 from .attn_res import BlockAttnRes
 from .engram import EngramMemory, build_canonical_vocab_map
-from .losses import chunked_linear_cross_entropy
+from .losses import chunked_linear_cross_entropy, chunked_token_losses, token_losses
 from .mhc import ManifoldHyperConnection
 from .moe import SparseMoE
 from .primitives import (
@@ -233,10 +233,16 @@ class PassCache:
     recent_tokens: torch.Tensor | None = None
     smear_state: torch.Tensor | None = None
 
+    schedule_key: tuple[int, int, int, int] | None = None
+
     @classmethod
-    def create(cls, cfg: ModelConfig) -> PassCache:
+    def create(cls, cfg: ModelConfig, num_passes_override: int | None = None) -> PassCache:
+        passes = cfg.num_passes if num_passes_override is None else num_passes_override
+        if passes < 0:
+            raise ValueError("num_passes_override must be nonnegative")
+        visits = cfg.n_prelude_layers + passes * cfg.n_core_layers + cfg.n_coda_layers
         return cls(
-            layer_caches=[LayerKVCache() for _ in range(cfg.n_logical_layers)],
+            layer_caches=[LayerKVCache() for _ in range(visits)],
             engram_conv_states={idx: None for idx in cfg.engram_layers},
             recent_tokens=None,
             smear_state=None,
@@ -248,6 +254,8 @@ class BirkhoffLoopLM(nn.Module):
 
     def __init__(self, cfg: ModelConfig, build_canonical_vocab: bool = False) -> None:
         super().__init__()
+        if cfg.routing_version not in (1, 2):
+            raise ValueError("Unknown routing version")
         self.cfg = cfg
         self.n_streams = cfg.active_streams
 
@@ -304,6 +312,10 @@ class BirkhoffLoopLM(nn.Module):
             n_blocks = max(
                 1, (cfg.n_logical_layers + cfg.attn_res_block_size - 1) // cfg.attn_res_block_size
             )
+            # Boundary 1 only records the first completed block. Keep historical
+            # parameter numbering and optimizer groups when loading v1 models.
+            if cfg.routing_version == 2:
+                n_blocks = max(0, n_blocks - 2) if cfg.attn_res_window != 1 else 0
             self.block_attn_res = nn.ModuleList(
                 [
                     BlockAttnRes(
@@ -338,6 +350,7 @@ class BirkhoffLoopLM(nn.Module):
                         gate_bias_init=cfg.engram_gate_bias_init,
                         norm_eps=cfg.norm_eps,
                         canonical_map=canon_map,
+                        hash_version=cfg.routing_version,
                     )
 
         self.final_norm = build_norm(cfg.d_model, norm_type=cfg.norm_type, eps=cfg.norm_eps)
@@ -377,7 +390,9 @@ class BirkhoffLoopLM(nn.Module):
         self,
         num_passes_override: int | None = None,
     ) -> list[tuple[str, int, BirkhoffLoopLayer]]:
-        passes = self.cfg.num_passes if num_passes_override is None else max(0, num_passes_override)
+        passes = self.cfg.num_passes if num_passes_override is None else num_passes_override
+        if passes < 0:
+            raise ValueError("num_passes_override must be nonnegative")
         schedule: list[tuple[str, int, BirkhoffLoopLayer]] = []
         for layer in self.prelude_layers:
             schedule.append(("prelude", 0, layer))
@@ -417,8 +432,26 @@ class BirkhoffLoopLM(nn.Module):
         track_max_logit: bool = False,
         num_passes_override: int | None = None,
         return_logits: bool | None = None,
+        exit_threshold: float | None = None,
     ) -> dict[str, Any]:
         bsz, seq_len = input_ids.shape
+        passes = self.cfg.num_passes if num_passes_override is None else num_passes_override
+        schedule = self._logical_schedule(num_passes_override=passes)
+        if exit_threshold is not None:
+            if self.training or self.exit_gate is None or not 0 < exit_threshold <= 1:
+                raise ValueError("exit_threshold requires eval mode, an exit gate and a value in (0, 1]")
+            # A cached prefix still needs keys for every depth a future token may use.
+            survival = torch.ones_like(input_ids, dtype=torch.float32)
+            exited = torch.zeros_like(input_ids, dtype=torch.bool)
+            exit_state = None
+        if past_cache is not None:
+            key = (len(self.prelude_layers), len(self.core_layers), passes, len(self.coda_layers))
+            if past_cache.schedule_key is None:
+                past_cache.schedule_key = key
+                if len(past_cache.layer_caches) != len(schedule):
+                    past_cache.layer_caches = [LayerKVCache() for _ in schedule]
+            elif past_cache.schedule_key != key:
+                raise ValueError("Cannot change the logical schedule of a populated PassCache")
         x = self.tok_emb(input_ids)
         if x.is_cuda and torch.is_autocast_enabled("cuda"):
             x = x.to(torch.get_autocast_dtype("cuda"))
@@ -446,7 +479,6 @@ class BirkhoffLoopLM(nn.Module):
             "engram_gates": {},
         }
 
-        schedule = self._logical_schedule(num_passes_override=num_passes_override)
         prev_pass_idx = -1
         prev_core_summary: torch.Tensor | None = None
         v0_anchor: torch.Tensor | None = None  # ARLoop (Nov 2026) first-layer value residual
@@ -454,18 +486,21 @@ class BirkhoffLoopLM(nn.Module):
         core_seen_in_pass = 0
 
         for logical_idx, (stage, pass_idx, layer) in enumerate(schedule):
-            if self.cfg.use_block_attn_res and logical_idx > 0 and (logical_idx % block_size == 0):
+            if self.block_attn_res and logical_idx > 0 and logical_idx % block_size == 0:
                 completed_blocks.append(x_streams)
-                blk_id = min(logical_idx // block_size, len(self.block_attn_res) - 1)
-                if return_telemetry:
-                    x_streams, w_blk = self.block_attn_res[blk_id](
-                        completed_blocks[:-1], completed_blocks[-1], return_weights=True
+                if self.cfg.attn_res_window > 0:
+                    completed_blocks = completed_blocks[-self.cfg.attn_res_window :]
+                if len(completed_blocks) > 1:
+                    offset = 2 if self.cfg.routing_version == 2 else 0
+                    blk_id = min(logical_idx // block_size - offset, len(self.block_attn_res) - 1)
+                    routed = self.block_attn_res[blk_id](
+                        completed_blocks[:-1], completed_blocks[-1], return_weights=return_telemetry
                     )
-                    telemetry["attn_res_weights"].append(w_blk.detach().mean(dim=(1, 2, 3)).cpu())
-                else:
-                    x_streams = self.block_attn_res[blk_id](
-                        completed_blocks[:-1], completed_blocks[-1], return_weights=False
-                    )
+                    if return_telemetry:
+                        x_streams, w_blk = routed
+                        telemetry["attn_res_weights"].append(w_blk.detach().mean(dim=(1, 2, 3)).cpu())
+                    else:
+                        x_streams = routed
 
             if stage == "core" and pass_idx != prev_pass_idx:
                 if len(self.cross_loop_gates) > 0:
@@ -545,7 +580,15 @@ class BirkhoffLoopLM(nn.Module):
                 prev_core_summary = x_streams.mean(dim=2)
                 core_seen_in_pass += 1
                 if core_seen_in_pass == core_len:
-                    pass_end_states.append(prev_core_summary)
+                    if self.training and targets is not None and self.exit_gate is not None:
+                        pass_end_states.append(prev_core_summary)
+                    if exit_threshold is not None and pass_idx < passes - 1:
+                        survival = survival * (1.0 - self.exit_gate.hazard(prev_core_summary))
+                        take = ~exited & ((1.0 - survival) >= exit_threshold)
+                        if exit_state is None:
+                            exit_state = torch.zeros_like(prev_core_summary)
+                        exit_state = torch.where(take.unsqueeze(-1), prev_core_summary, exit_state)
+                        exited = exited | take
 
             if return_hidden_states:
                 hidden_visits.append(x_streams.mean(dim=2))
@@ -562,7 +605,16 @@ class BirkhoffLoopLM(nn.Module):
                         }
                     )
 
-        h_final = self.final_norm(x_streams.mean(dim=2))
+            if (
+                exit_threshold is not None and past_cache is None and stage == "core"
+                and core_seen_in_pass == core_len and bool(exited.all())
+            ):
+                break
+
+        summary = x_streams.mean(dim=2)
+        if exit_threshold is not None and exit_state is not None:
+            summary = torch.where(exited.unsqueeze(-1), exit_state, summary)
+        h_final = self.final_norm(summary)
 
         # Use Cut-CE style chunked linear cross-entropy when training w/o explicit logit request
         need_logits = (targets is None) if return_logits is None else return_logits
@@ -573,24 +625,18 @@ class BirkhoffLoopLM(nn.Module):
         logits = None
         loss = None
         z_w = self.cfg.z_loss_weight if self.training else 0.0
-        if use_chunked:
-            loss = chunked_linear_cross_entropy(
-                h_final,
-                self.lm_head.weight,
-                targets,
-                chunk_size=self.cfg.ce_chunk_size,
-                z_loss_weight=z_w,
-            )
-        else:
+        if not use_chunked and (need_logits or targets is not None):
             logits = self.lm_head(h_final)
-            if targets is not None:
-                logits_f = logits.reshape(-1, logits.size(-1)).float()
-                targets_f = targets.reshape(-1)
-                loss = F.cross_entropy(logits_f, targets_f, ignore_index=-100)
-                if z_w > 0.0:
-                    valid = (targets_f != -100).float()
-                    lse = torch.logsumexp(logits_f, dim=-1)
-                    loss = loss + z_w * ((lse * lse) * valid).sum() / valid.sum().clamp_min(1.0)
+        if targets is not None:
+            if use_chunked:
+                final_ce, z_penalty = chunked_token_losses(
+                    h_final, self.lm_head.weight, targets, self.cfg.ce_chunk_size, z_loss_weight=z_w
+                )
+            else:
+                final_ce, z_penalty = token_losses(logits, targets, -100, z_w)
+            valid = targets != -100
+            count = valid.sum().clamp_min(1)
+            loss = (final_ce.sum() + z_penalty) / count
 
         # Auxiliary losses strictly during training when targets are supplied
         if targets is not None and self.training:
@@ -602,7 +648,7 @@ class BirkhoffLoopLM(nn.Module):
                 )
                 next_emb = self.tok_emb(safe_next_ids).detach().to(h_final.dtype)
                 h_mtp = self.mtp_head(h_final[:, :-1, :], next_emb)
-                mtp_targets = targets[:, 1:]
+                mtp_targets = targets[:, 1:].masked_fill(~valid_next, -100)
                 mtp_loss = chunked_linear_cross_entropy(
                     h_mtp, self.lm_head.weight, mtp_targets, chunk_size=self.cfg.ce_chunk_size
                 )
@@ -621,21 +667,20 @@ class BirkhoffLoopLM(nn.Module):
                     else:
                         p_exit = survival
                     exit_probs_list.append(p_exit)
-                exit_probs = torch.stack(exit_probs_list, dim=0).clamp_min(1e-7)  # [P, B, T]
-                # Deep supervision on intermediate passes weighted by mean exit probability
-                aux_ce = torch.zeros((), device=h_final.device, dtype=torch.float32)
-                for p_idx in range(n_p - 1):
-                    w_p = exit_probs[p_idx].mean()
-                    h_p = self.final_norm(pass_end_states[p_idx])
-                    ce_p = chunked_linear_cross_entropy(
-                        h_p, self.lm_head.weight, targets, chunk_size=self.cfg.ce_chunk_size
+                exit_probs = torch.stack(exit_probs_list, dim=0)
+                # The last exit is the normal post-coda prediction. Reuse its CE
+                # without applying the log-partition penalty a second time.
+                expected = exit_probs[-1] * final_ce
+                for p_idx, state in enumerate(pass_end_states[:-1]):
+                    ce_p, _ = chunked_token_losses(
+                        self.final_norm(state), self.lm_head.weight, targets, self.cfg.ce_chunk_size
                     )
-                    aux_ce = aux_ce + w_p * ce_p
-                # Entropy regularization prevents trivial collapse to always exiting at Pass 1 or Pass K
-                entropy = -(exit_probs * exit_probs.log()).sum(dim=0).mean()
-                loss = loss + self.cfg.exit_loss_weight * aux_ce - self.cfg.exit_entropy_weight * entropy
+                    expected = expected + exit_probs[p_idx] * ce_p
+                entropy = -(exit_probs * exit_probs.clamp_min(1e-30).log()).sum(dim=0)
+                aux = self.cfg.exit_loss_weight * expected - self.cfg.exit_entropy_weight * entropy
+                loss = loss + aux.masked_fill(~valid, 0).sum() / count
                 if return_telemetry:
-                    telemetry["exit_probs"] = exit_probs.detach().mean(dim=(1, 2)).cpu().tolist()
+                    telemetry["exit_probs"] = ((exit_probs.detach() * valid).sum((1, 2)) / count).cpu().tolist()
 
         result: dict[str, Any] = {"logits": logits, "loss": loss}
         if return_hidden_states:
@@ -651,10 +696,13 @@ class BirkhoffLoopLM(nn.Module):
         max_new_tokens: int = 64,
         temperature: float = 0.8,
         top_k: int = 50,
+        num_passes_override: int | None = None,
+        exit_threshold: float | None = None,
     ) -> torch.Tensor:
         self.eval()
-        cache = PassCache.create(self.cfg)
-        out = self.forward(prompt_ids, past_cache=cache)
+        cache = PassCache.create(self.cfg, num_passes_override)
+        options = dict(past_cache=cache, num_passes_override=num_passes_override, exit_threshold=exit_threshold)
+        out = self.forward(prompt_ids, **options)
         generated = prompt_ids
         next_logits = out["logits"][:, -1, :]
 
@@ -669,11 +717,62 @@ class BirkhoffLoopLM(nn.Module):
                 probs = F.softmax(scaled, dim=-1)
                 next_tok = torch.multinomial(probs, num_samples=1)
             generated = torch.cat([generated, next_tok], dim=1)
-            out = self.forward(next_tok, past_cache=cache)
+            out = self.forward(next_tok, **options)
             next_logits = out["logits"][:, -1, :]
         return generated
 
-    def param_summary(self) -> dict[str, Any]:
+    def forward_flops_per_token(self, seq_len: int) -> dict[str, float]:
+        """Leading training-forward multiply-adds, at the configured loop depth.
+
+        Count two FLOPs per MAC, useful causal attention pairs, and only the
+        selected experts. Omit elementwise ops, memory traffic and recomputation.
+        """
+        if seq_len < 1:
+            raise ValueError("seq_len must be positive")
+
+        def linear(module: nn.Module) -> int:
+            return 2 * sum(m.weight.numel() for m in module.modules() if isinstance(m, nn.Linear))
+
+        cfg = self.cfg
+        d, n = cfg.d_model, self.n_streams
+        projections = attention = routing = 0
+        for _, _, layer in self._logical_schedule():
+            projections += linear(layer)
+            if isinstance(layer.ffn, SparseMoE):
+                moe = layer.ffn
+                projections += 2 * moe.top_k * (moe.w_gate_up[0].numel() + moe.w_down[0].numel())
+            # QK^T and AV, each visiting T(T+1)/2 pairs per head.
+            attention += 2 * (seq_len + 1) * layer.attn.q_dim
+            if layer.use_mhc:
+                routing += 4 * (n * n + 2 * n) * d  # read, mix and scatter twice
+            if layer.short_conv is not None:
+                routing += 2 * layer.short_conv.conv.weight.numel()
+
+        if self.block_attn_res:
+            for boundary in range(2, (cfg.n_logical_layers - 1) // cfg.attn_res_block_size + 1):
+                sources = min(boundary, cfg.attn_res_window) if cfg.attn_res_window > 0 else boundary
+                routing += 4 * sources * n * d  # depth scores and weighted sums
+        memory = sum(linear(e) + 2 * (d + e.short_conv.conv.weight.numel()) for e in self.engrams.values())
+        auxiliary = linear(self.cross_loop_gates)
+        if self.smear_gate is not None:
+            auxiliary += linear(self.smear_gate)
+        exits = cfg.num_passes - 1 if self.exit_gate is not None and cfg.exit_loss_weight > 0 else 0
+        if exits:
+            auxiliary += exits * linear(self.exit_gate)
+        mtp = 0.0
+        if self.mtp_head is not None and cfg.mtp_loss_weight > 0:
+            mtp = (seq_len - 1) / seq_len
+            auxiliary += mtp * linear(self.mtp_head)
+        return {
+            "layer_projections": projections,
+            "causal_attention": attention,
+            "stream_depth_and_conv": routing,
+            "engram": memory,
+            "auxiliary_and_cross_loop": auxiliary,
+            "vocabulary": (1 + exits + mtp) * linear(self.lm_head),
+        }
+
+    def param_summary(self, seq_len: int | None = None) -> dict[str, Any]:
         total_params = sum(p.numel() for p in self.parameters())
         engram_params = sum(p.numel() for p in self.engrams.parameters())
         emb_params = self.tok_emb.weight.numel()
@@ -695,7 +794,9 @@ class BirkhoffLoopLM(nn.Module):
         effective_looped_active = (
             emb_params + prelude_act + core_act * self.cfg.num_passes + coda_act
         )
-        est_flops_per_token = 6 * max(1, effective_looped_active - emb_params)
+        seq_len = self.cfg.max_seq_len if seq_len is None else seq_len
+        forward_cost = self.forward_flops_per_token(seq_len)
+        est_flops_per_token = round(3 * sum(forward_cost.values()))
 
         return {
             "total_params": total_params,
@@ -705,5 +806,7 @@ class BirkhoffLoopLM(nn.Module):
             "effective_active_params_looped": effective_looped_active,
             "physical_layers": self.cfg.n_physical_layers,
             "logical_layers": self.cfg.n_logical_layers,
+            "flops_seq_len": seq_len,
+            "est_forward_flops_per_token": forward_cost,
             "est_train_flops_per_token": est_flops_per_token,
         }

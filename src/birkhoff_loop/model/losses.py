@@ -1,10 +1,4 @@
-"""Memory-efficient Chunked Linear Cross-Entropy with exact zero-VRAM z-loss.
-
-Uses `torch.utils.checkpoint` over token chunks (default 2048) with native fused
-`F.cross_entropy` + optional Olmicro/PaLM z-loss (`alpha * logsumexp(logits)^2`).
-This stays 100% inside `torch.compile` / TorchInductor with zero custom autograd
-graph breaks while avoiding materializing the full `[B*T, V]` logit tensor in HBM.
-"""
+"""Chunked linear cross-entropy with optional log-partition penalty."""
 
 from __future__ import annotations
 
@@ -13,20 +7,55 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 
-def _chunk_ce_and_zloss(
-    h_chunk: torch.Tensor,
-    weight: torch.Tensor,
-    t_chunk: torch.Tensor,
-    ignore_index: int,
-    z_loss_weight: float,
-) -> torch.Tensor:
-    logits = F.linear(h_chunk, weight.to(h_chunk.dtype)).float()
-    loss = F.cross_entropy(logits, t_chunk, ignore_index=ignore_index, reduction="sum")
+def token_losses(
+    logits: torch.Tensor, targets: torch.Tensor, ignore_index: int, z_loss_weight: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return unreduced CE and the summed penalty, separately for exit supervision."""
+    logits = logits.reshape(-1, logits.size(-1)).float()
+    ce = F.cross_entropy(logits, targets.reshape(-1), ignore_index=ignore_index, reduction="none")
+    penalty = logits.new_zeros(())
     if z_loss_weight > 0.0:
-        valid = (t_chunk != ignore_index).float()
-        lse = torch.logsumexp(logits, dim=-1)
-        loss = loss + z_loss_weight * ((lse * lse) * valid).sum()
-    return loss
+        lse = torch.logsumexp(logits, dim=-1).masked_fill(targets.reshape(-1) == ignore_index, 0)
+        penalty = z_loss_weight * lse.square().sum()
+    return ce.view_as(targets), penalty
+
+
+def _chunk_losses(h, weight, targets, ignore_index, z_loss_weight):
+    return token_losses(F.linear(h, weight.to(h.dtype)), targets, ignore_index, z_loss_weight)
+
+
+def chunked_token_losses(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    chunk_size: int = 2048,
+    ignore_index: int = -100,
+    z_loss_weight: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep one scalar per token without retaining every chunk's vocabulary logits."""
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    h = hidden.reshape(-1, hidden.shape[-1])
+    t = targets.reshape(-1)
+    if h.size(0) != t.numel():
+        raise ValueError("Expected one target per hidden state")
+    if t.numel() <= chunk_size:
+        ce, penalty = _chunk_losses(h, weight, t, ignore_index, z_loss_weight)
+        return ce.view_as(targets), penalty
+
+    use_ckpt = torch.is_grad_enabled() and (h.requires_grad or weight.requires_grad)
+    chunks = []
+    penalty = h.new_zeros((), dtype=torch.float32)
+    for start in range(0, t.numel(), chunk_size):
+        sl = slice(start, start + chunk_size)
+        args = (h[sl], weight, t[sl], ignore_index, z_loss_weight)
+        if use_ckpt:
+            ce, z = checkpoint(_chunk_losses, *args, use_reentrant=False)
+        else:
+            ce, z = _chunk_losses(*args)
+        chunks.append(ce)
+        penalty = penalty + z
+    return torch.cat(chunks).view_as(targets), penalty
 
 
 def chunked_linear_cross_entropy(
@@ -37,33 +66,6 @@ def chunked_linear_cross_entropy(
     ignore_index: int = -100,
     z_loss_weight: float = 0.0,
 ) -> torch.Tensor:
-    """Exact linear + cross-entropy (+ optional z-loss) without [B*T, V] logit HBM."""
-    h_flat = hidden.reshape(-1, hidden.shape[-1])
-    t_flat = targets.reshape(-1)
-    n_tokens = h_flat.shape[0]
-    valid_count = (t_flat != ignore_index).sum().clamp_min(1).float()
-    z_w = float(z_loss_weight)
-
-    if n_tokens <= chunk_size:
-        return _chunk_ce_and_zloss(h_flat, weight, t_flat, ignore_index, z_w) / valid_count
-
-    use_ckpt = torch.is_grad_enabled() and (h_flat.requires_grad or weight.requires_grad)
-    total_loss = torch.zeros((), device=h_flat.device, dtype=torch.float32)
-    for start in range(0, n_tokens, chunk_size):
-        end = min(n_tokens, start + chunk_size)
-        h_c = h_flat[start:end]
-        t_c = t_flat[start:end]
-        if use_ckpt:
-            chunk_loss = checkpoint(
-                _chunk_ce_and_zloss,
-                h_c,
-                weight,
-                t_c,
-                ignore_index,
-                z_w,
-                use_reentrant=False,
-            )
-        else:
-            chunk_loss = _chunk_ce_and_zloss(h_c, weight, t_c, ignore_index, z_w)
-        total_loss = total_loss + chunk_loss
-    return total_loss / valid_count
+    """Mean over supervised tokens, with a differentiable zero for an empty mask."""
+    ce, penalty = chunked_token_losses(hidden, weight, targets, chunk_size, ignore_index, z_loss_weight)
+    return (ce.sum() + penalty) / (targets != ignore_index).sum().clamp_min(1)

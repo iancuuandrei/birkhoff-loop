@@ -51,7 +51,7 @@ def _load_library() -> ctypes.CDLL | None:
                 _bind_signatures(lib)
                 _LIB = lib
                 return _LIB
-            except OSError:
+            except (OSError, AttributeError):
                 continue
     return None
 
@@ -61,7 +61,7 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     u16_p = ctypes.POINTER(ctypes.c_uint16)
     f64_p = ctypes.POINTER(ctypes.c_double)
 
-    lib.engram_hash_batch.argtypes = [
+    lib.engram_hash_batch_v2.argtypes = [
         i64_p,
         i64_p,
         ctypes.c_int64,
@@ -75,7 +75,7 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_int64,
         i64_p,
     ]
-    lib.engram_hash_batch.restype = None
+    lib.engram_hash_batch_v2.restype = None
 
     lib.generate_multihop_batch_cpp.argtypes = [
         ctypes.c_int64,
@@ -126,6 +126,7 @@ def engram_hash_batch_native(
     hash_active: np.ndarray,
     head_offsets: np.ndarray,
     table_size: int,
+    hash_version: int = 2,
 ) -> np.ndarray:
     """Compute [B, T, total_heads] global Engram indices via C++20 + OpenMP (or NumPy fallback)."""
     tok = np.ascontiguousarray(token_ids, dtype=np.int64)
@@ -135,11 +136,15 @@ def engram_hash_batch_native(
     offs = np.ascontiguousarray(head_offsets, dtype=np.int64)
     bsz, seq_len = tok.shape
     total_heads, max_order = mults.shape
+    if hash_version not in (1, 2) or table_size < 1:
+        raise ValueError("Expected hash version 1 or 2 and a positive table size")
+    if cmap.ndim != 1 or not cmap.size or act.shape != mults.shape or offs.shape != (total_heads,):
+        raise ValueError("Invalid canonical map, active mask or head offsets")
     out = np.empty((bsz, seq_len, total_heads), dtype=np.int64)
 
     lib = _load_library()
-    if lib is not None:
-        lib.engram_hash_batch(
+    if lib is not None and hash_version == 2:
+        lib.engram_hash_batch_v2(
             tok.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
             cmap.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
             int(cmap.size),
@@ -159,8 +164,14 @@ def engram_hash_batch_native(
     canon = cmap[np.clip(tok, 0, cmap.size - 1)]
     acc = np.zeros((bsz, seq_len, total_heads), dtype=np.int64)
     for s in range(max_order):
-        shifted = canon if s == 0 else np.pad(canon[:, :-s], ((0, 0), (s, 0)), constant_values=0)
+        shifted = np.full_like(canon, -1 if hash_version == 2 else 0)
+        if s < seq_len:
+            shifted[:, s:] = canon[:, :seq_len - s]
         tok_s = (shifted[:, :, None] + 1) * mults[None, None, :, s]
+        if hash_version == 2:
+            tok_s &= 0xFFFFFFFF
+            tok_s = ((tok_s ^ (tok_s >> 16)) * 0x45D9F3B) & 0xFFFFFFFF
+            tok_s ^= tok_s >> 16
         step_acc = np.remainder(acc * np.int64(1315423911) + tok_s, np.int64(table_size))
         acc = np.where(act[None, None, :, s] != 0, step_acc, acc)
     return np.clip(acc, 0, table_size - 1) + offs[None, None, :]
@@ -181,6 +192,8 @@ def generate_multihop_native(
     lib = _load_library()
     if lib is None:
         return None
+    if num_nodes < 1 or hops < 0:
+        raise ValueError("Pointer chasing needs a positive node count and nonnegative hop count")
     seq_len = 4 * num_nodes + 3
     out_x = np.empty((batch_size, seq_len), dtype=np.int64)
     out_y = np.empty((batch_size, seq_len), dtype=np.int64)
@@ -209,6 +222,9 @@ def paired_block_bootstrap(
     """Paired moving-block bootstrap for model comparison (diffs = candidate_loss - baseline_loss)."""
     d = np.ascontiguousarray(diffs, dtype=np.float64).reshape(-1)
     n = int(d.size)
+    if n < 2 or not np.isfinite(d).all() or n_replicates < 1 or block_len < 1:
+        raise ValueError("Need finite paired differences, n >= 2 and positive block length and replicates")
+    block_len = min(block_len, max(1, n // 2))
     means = np.empty(n_replicates, dtype=np.float64)
 
     lib = _load_library()
@@ -241,7 +257,10 @@ def paired_block_bootstrap(
         "mean_delta": float(d.mean()),
         "ci95_low": float(np.percentile(means, 2.5)),
         "ci95_high": float(np.percentile(means, 97.5)),
-        "p_value_one_sided": float(np.mean(means >= 0.0)),
+        # Lower-tail test of H0: mean delta = 0. Center the resampled statistic
+        # under the null and include the observed draw in the Monte Carlo count.
+        "p_value_one_sided": float((1 + np.count_nonzero(means - d.mean() <= d.mean())) / (n_replicates + 1)),
+        "fraction_nonnegative": float(np.mean(means >= 0.0)),
     }
 
 

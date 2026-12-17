@@ -61,9 +61,9 @@ export const FigureArchitectureAndLoops: React.FC<Props> = ({ exportMode = false
     >
       <div>
         <header className="sheet-header" style={{ marginBottom: 24 }}>
-          <h1 className="sheet-title">Reuse 8 layers three times. Keep signals bounded.</h1>
+          <h1 className="sheet-title">Three passes through eight shared layers</h1>
           <p className="sheet-subtitle">
-            Exact 24-permutation doubly-stochastic mixing stabilizes looped residuals · zero-retraining
+            24-permutation residual mixing · archived zero-retraining
             pass-count sweep at inference
           </p>
         </header>
@@ -113,7 +113,7 @@ export const FigureArchitectureAndLoops: React.FC<Props> = ({ exportMode = false
               28.56 PPL · 3.3519
             </text>
             <text x={1052} y={54} fontSize={11} fill="#8C8E96">
-              1.1186 UTF-8 bits/byte
+              32 physical layers
             </text>
 
             {/* Row 2: Birkhoff-Loop Full */}
@@ -125,7 +125,7 @@ export const FigureArchitectureAndLoops: React.FC<Props> = ({ exportMode = false
               157.3M backbone
             </text>
             <text x={16} y={163} fontSize={11.5} fill="#8C8E96">
-              + 27.5M lookup table
+              + 27.5M Engram
             </text>
 
             <rect x={198} y={108} width={210} height={74} rx={8} fill="#FFFFFF" stroke="#D5D7DF" />
@@ -188,7 +188,7 @@ export const FigureArchitectureAndLoops: React.FC<Props> = ({ exportMode = false
               28.51 PPL · 3.3504
             </text>
             <text x={1052} y={152} fontSize={11.5} fill="#111111">
-              1.1172 UTF-8 bits/byte
+              16 physical layers
             </text>
             <text x={1052} y={168} fontSize={11} fill="#666662">
               -30% total · -40% backbone weights
@@ -201,7 +201,7 @@ export const FigureArchitectureAndLoops: React.FC<Props> = ({ exportMode = false
           <div>
             <h2 className="section-heading">Changing loop count at inference (trained at K = 3)</h2>
             <p className="section-caption">
-              Sharp optimum at trained depth K = 3 · Birkhoff routing stabilizes single-pass early exit
+              All three models had minimum loss at the trained depth K = 3
             </p>
 
             <svg className="svg-chart" viewBox={`0 0 ${kW} ${kH}`} role="img">

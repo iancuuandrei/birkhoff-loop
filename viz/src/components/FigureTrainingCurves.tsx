@@ -28,7 +28,7 @@ export const FigureTrainingCurves: React.FC<Props> = ({ exportMode = false }) =>
   const sxL = (m: number) => pad.l + ((m - xMinL) / (xMaxL - xMinL)) * pw;
   const syL = (v: number) => pad.t + (1 - (v - yMinL) / (yMaxL - yMinL)) * ph;
 
-  // Right: Same GPU compute (0.15 -> 1.40 x 10^18 FLOPs)
+  // Right: Historical compute proxy (0.15 -> 1.40 x 10^18 FLOPs)
   const flopsE18 = (step: number, fpt: number) => (step * TOKENS_PER_STEP * fpt) / 1e18;
   const xMinR = 0.15;
   const xMaxR = 1.40;
@@ -126,7 +126,7 @@ export const FigureTrainingCurves: React.FC<Props> = ({ exportMode = false }) =>
     >
       <div>
         <header className="sheet-header" style={{ marginBottom: 28 }}>
-          <h1 className="sheet-title">Leads every step on equal data. Data wins at 1B scale.</h1>
+          <h1 className="sheet-title">Validation loss over training</h1>
           <p className="sheet-subtitle">
             FineWeb10B validation loss (lower is better) · 262k tokens/step · BF16 + Polar Express
             NorMuon + WSD cooldown
@@ -136,9 +136,9 @@ export const FigureTrainingCurves: React.FC<Props> = ({ exportMode = false }) =>
         <div className="two-col" style={{ gap: 48 }}>
           {/* LEFT: Same Data (Iso-Token) */}
           <div>
-            <h2 className="section-heading">Same data (1B tokens): Birkhoff-Loop leads all the way</h2>
+            <h2 className="section-heading">Shared training budget up to 1B tokens</h2>
             <p className="section-caption">
-              Beats the 264M 32-layer model on 11/11 logged validation checkpoints
+              The looped model has lower loss at 11 of 12 shared checkpoints
             </p>
 
             <svg className="svg-chart" viewBox={`0 0 ${W} ${H}`} role="img">
@@ -286,17 +286,17 @@ export const FigureTrainingCurves: React.FC<Props> = ({ exportMode = false }) =>
                 paddingTop: 10,
               }}
             >
-              <strong style={{ color: "#111111", fontWeight: 600 }}>Consistent iso-token lead:</strong>{" "}
-              Birkhoff-Loop (157M backbone) stays below Dense 32L (264M) across the full plateau and
-              cooldown, finishing ahead on held-out eval (3.3504 vs. 3.3519).
+              <strong style={{ color: "#111111", fontWeight: 600 }}>Checkpoint comparison.</strong>{" "}
+              Dense 32L has lower loss at the final shared step (3.3343 vs. 3.3380).
+              The separate evaluation sample reverses that order (3.3519 vs. 3.3504).
             </p>
           </div>
 
-          {/* RIGHT: Same Compute (Iso-FLOPs) */}
+          {/* RIGHT: Historical compute proxy */}
           <div>
-            <h2 className="section-heading">Same GPU compute: 2x tokens still beats depth</h2>
+            <h2 className="section-heading">Historical compute proxy</h2>
             <p className="section-caption">
-              Honest Chinchilla takeaway · at 1B tokens, feeding a 16L model 2x more data wins
+              The shallow 16-layer run used twice as many training tokens
             </p>
 
             <svg className="svg-chart" viewBox={`0 0 ${W} ${H}`} role="img">
@@ -332,7 +332,7 @@ export const FigureTrainingCurves: React.FC<Props> = ({ exportMode = false }) =>
                 </g>
               ))}
               <text x={pad.l + pw / 2} y={H - 4} textAnchor="middle" fontSize={12} fill="#666662">
-                Cumulative active training FLOPs
+                Legacy FLOP proxy
               </text>
 
               {flopsSeries.map((s) => {
@@ -381,9 +381,9 @@ export const FigureTrainingCurves: React.FC<Props> = ({ exportMode = false }) =>
                 paddingTop: 10,
               }}
             >
-              <strong style={{ color: "#111111", fontWeight: 600 }}>Why 2x tokens wins here:</strong>{" "}
-              At 1B tokens, models are data-starved. Depth looping pays off in weight-memory-bound
-              and higher-token regimes (next up: 1.2B &amp; 2B scale runs).
+              <strong style={{ color: "#111111", fontWeight: 600 }}>Interpretation.</strong>{" "}
+              The historical estimate excludes vocabulary projections, attention products and auxiliary
+              work. The curves cannot establish equal training cost.
             </p>
           </div>
         </div>
@@ -391,9 +391,9 @@ export const FigureTrainingCurves: React.FC<Props> = ({ exportMode = false }) =>
 
       <div className="stat-footer" style={{ marginTop: 22 }}>
         <div className="stat-item">
-          <p className="stat-number accent">11 / 11</p>
+          <p className="stat-number accent">11 / 12</p>
           <p className="stat-desc">
-            checkpoints where Birkhoff-Loop (185M) beats Standard 32L (264M) on equal data
+            shared checkpoints with lower loss for Birkhoff-Loop than dense 32L
           </p>
         </div>
         <div className="stat-item">
@@ -403,9 +403,9 @@ export const FigureTrainingCurves: React.FC<Props> = ({ exportMode = false }) =>
           </p>
         </div>
         <div className="stat-item">
-          <p className="stat-number">+0.3%</p>
+          <p className="stat-number">+1.0%</p>
           <p className="stat-desc">
-            step-time overhead from 27.5M N-gram memory (36.8k tok/s · 0 torch.compile breaks)
+            step-time difference implied by 37,130 vs. 36,750 tokens/s at equal batch size
           </p>
         </div>
       </div>

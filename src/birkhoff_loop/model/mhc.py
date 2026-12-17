@@ -1,13 +1,12 @@
 """Birkhoff-Polytope Hyper-Connections: mHC-lite (Jan 2026, arXiv:2601.05732) & Sinkhorn mHC (2512.24880).
 
-Supports two mathematically rigorous parameterizations of doubly stochastic H_res in B_n:
+Supports two parameterizations of residual routing:
   1. `mode="bvn"` (DEFAULT — mHC-lite, Yang & Gao, Jan 2026):
      Exact Birkhoff-von Neumann convex combination over all n! permutation matrices
      (for n=4, 4! = 24 matrices):
          H_res = sum_{k=1}^{n!} softmax(z)_k * P_k
      Initialized with identity permutation logit = 0.0 and all other permutations = -8.0.
-     Zero approximation error (1e-7 exact doubly stochasticity!), faster than 20 Sinkhorn
-     iterations, and exact smooth autograd with zero custom kernel required.
+     Doubly stochastic in real arithmetic, subject to FP32 summation error.
   2. `mode="sinkhorn"` (DeepSeek mHC, Dec 2025):
      Fused Triton 4x4 register-resident log-Sinkhorn-Knopp projection with PyTorch fallback.
 """
@@ -27,8 +26,8 @@ from .primitives import RMSNorm
 
 def build_permutation_basis(n: int) -> torch.Tensor:
     """Return all n! permutation matrices of size [n!, n, n] with index 0 == identity I_n."""
-    if n > 5:
-        raise ValueError(f"Exact BvN permutation basis requires n <= 5 (n! grows rapidly), got {n}")
+    if not 1 <= n <= 5:
+        raise ValueError(f"Exact BvN permutation basis requires 1 <= n <= 5 (n! grows rapidly), got {n}")
     perms = list(itertools.permutations(range(n)))
     # Guarantee index 0 is strictly the identity permutation (0, 1, ..., n-1)
     ident = tuple(range(n))
@@ -47,7 +46,7 @@ def sinkhorn_knopp(
     num_iters: int = 15,
     eps: float = 1e-8,
 ) -> torch.Tensor:
-    """Project unconstrained [..., n, n] logits onto the Birkhoff polytope (doubly stochastic)."""
+    """Approximate doubly stochastic scaling of [..., n, n] logits in log space."""
     return fast_sinkhorn_knopp(logits, num_iters=num_iters, eps=eps)
 
 
@@ -68,6 +67,8 @@ class ManifoldHyperConnection(nn.Module):
         norm_eps: float = 1e-6,
     ) -> None:
         super().__init__()
+        if n_streams < 1:
+            raise ValueError("n_streams must be positive")
         if mode not in ("bvn", "sinkhorn"):
             raise ValueError(f"Unknown mHC mode '{mode}'. Expected 'bvn' or 'sinkhorn'.")
         self.d_model = d_model
@@ -79,9 +80,9 @@ class ManifoldHyperConnection(nn.Module):
         self.norm = RMSNorm(flat_dim, eps=norm_eps)
 
         # Dynamic scaling scalars initialized small (alpha = 0.01) for identity start
-        self.alpha_pre = nn.Parameter(torch.tensor(alpha_init))
-        self.alpha_post = nn.Parameter(torch.tensor(alpha_init))
-        self.alpha_res = nn.Parameter(torch.tensor(alpha_init))
+        self.alpha_pre = nn.Parameter(torch.tensor(float(alpha_init)))
+        self.alpha_post = nn.Parameter(torch.tensor(float(alpha_init)))
+        self.alpha_res = nn.Parameter(torch.tensor(float(alpha_init)))
 
         # Static biases for H_pre (~1/n) and H_post (~1.0)
         pre_p = 1.0 / n_streams
@@ -92,7 +93,14 @@ class ManifoldHyperConnection(nn.Module):
         if mode == "bvn":
             perm_basis = build_permutation_basis(n_streams)  # [n!, n, n]
             self.n_perms = perm_basis.shape[0]
-            # Flatten basis to [n!, n*n] for a single ultra-fast Tensor Core matmul!
+            # Retain the flattened basis for checkpoint compatibility. Each (i,j)
+            # receives exactly (n-1)! masses. Indexing avoids AMP/TF32 GEMM rounding.
+            perms = list(itertools.permutations(range(n_streams)))
+            groups = [
+                [k for k, perm in enumerate(perms) if perm[i] == j]
+                for i in range(n_streams) for j in range(n_streams)
+            ]
+            self.register_buffer("perm_groups", torch.tensor(groups), persistent=False)
             self.register_buffer("perm_basis_flat", perm_basis.view(self.n_perms, n_streams * n_streams))
             res_out_dim = self.n_perms
             # mHC-lite exact paper init (arXiv:2601.05732): identity=0.0, all others=-8.0
@@ -125,13 +133,12 @@ class ManifoldHyperConnection(nn.Module):
         h_post = (2.0 * torch.sigmoid(self.alpha_post * raw_post + self.bias_post)).to(x_streams.dtype)
 
         if self.mode == "bvn":
-            # Exact Birkhoff-von Neumann convex combination via 1 softmax + 1 matmul!
-            perm_weights = F.softmax((self.alpha_res * raw_res + self.bias_res).float(), dim=-1)
-            h_res = torch.matmul(perm_weights, self.perm_basis_flat.float()).view(bsz, seq_len, n, n)
-            h_res = h_res.to(x_streams.dtype)
+            logits = self.alpha_res.float() * raw_res.float() + self.bias_res.float()
+            perm_weights = F.softmax(logits, dim=-1)
+            h_res = perm_weights[..., self.perm_groups].sum(-1).view(bsz, seq_len, n, n)
         else:
-            h_res_logits = self.alpha_res * raw_res.view(bsz, seq_len, n, n) + self.bias_res
-            h_res = sinkhorn_knopp(h_res_logits, num_iters=self.sinkhorn_iters).to(x_streams.dtype)
+            h_res_logits = self.alpha_res.float() * raw_res.float().view(bsz, seq_len, n, n) + self.bias_res.float()
+            h_res = sinkhorn_knopp(h_res_logits, num_iters=self.sinkhorn_iters)
         return h_pre, h_post, h_res
 
     def read(self, x_streams: torch.Tensor, h_pre: torch.Tensor) -> torch.Tensor:

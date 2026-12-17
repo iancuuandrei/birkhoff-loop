@@ -40,8 +40,6 @@ def fit_tuned_lens(
 ) -> TunedLensSuite:
     """Fit Tuned Lens probes onto a frozen BirkhoffLoopLM."""
     model.eval()
-    for p in model.parameters():
-        p.requires_grad_(False)
 
     lens = TunedLensSuite(model.cfg.n_logical_layers, model.cfg.d_model).to(device)
     opt = torch.optim.AdamW(lens.parameters(), lr=lr, weight_decay=0.0)
@@ -55,14 +53,13 @@ def fit_tuned_lens(
             visits = [h.detach() for h in out["hidden_states"]]
 
         opt.zero_grad(set_to_none=True)
-        total_kl = torch.zeros((), device=device)
         for v_idx, h_v in enumerate(visits):
             h_trans = lens.translate(v_idx, h_v)
             logits_v = model.lm_head(model.final_norm(h_trans)).float()
             log_probs_v = F.log_softmax(logits_v, dim=-1)
-            kl = F.kl_div(log_probs_v, final_probs, reduction="batchmean")
-            total_kl = total_kl + kl
-        total_kl.backward()
+            kl = F.kl_div(log_probs_v, final_probs, reduction="sum") / x.numel()
+            # Release vocabulary activations per visit and leave the base model untouched.
+            kl.backward(inputs=tuple(lens.translators[v_idx].parameters()))
         opt.step()
 
     return lens
@@ -84,8 +81,11 @@ def evaluate_tuned_lens(
     agree_sum = [0.0] * n_visits
     ce_sum = [0.0] * n_visits
 
+    tokens = valid = 0
     for _ in range(batches):
         x, y = loader.next_batch(device)
+        tokens += x.numel()
+        valid += int((y != -100).sum())
         out = model(x, return_hidden_states=True)
         final_logits = out["logits"].float()
         final_probs = F.softmax(final_logits, dim=-1)
@@ -95,16 +95,18 @@ def evaluate_tuned_lens(
             h_trans = lens.translate(v_idx, h_v)
             logits_v = model.lm_head(model.final_norm(h_trans)).float()
             log_probs_v = F.log_softmax(logits_v, dim=-1)
-            kl_sum[v_idx] += float(F.kl_div(log_probs_v, final_probs, reduction="batchmean").item())
-            agree_sum[v_idx] += float((logits_v.argmax(dim=-1) == final_top1).float().mean().item())
+            kl_sum[v_idx] += float(F.kl_div(log_probs_v, final_probs, reduction="sum").item())
+            agree_sum[v_idx] += float((logits_v.argmax(dim=-1) == final_top1).sum().item())
             ce_sum[v_idx] += float(
-                F.cross_entropy(logits_v.reshape(-1, logits_v.size(-1)), y.reshape(-1)).item()
+                F.cross_entropy(logits_v.reshape(-1, logits_v.size(-1)), y.reshape(-1), reduction="sum").item()
             )
 
-    n = max(1, batches)
+    if not valid:
+        raise ValueError("Tuned lens evaluation requires supervised tokens")
     return {
+        "kl_unit": "nats_per_token",
         "n_visits": n_visits,
-        "kl_to_final": [v / n for v in kl_sum],
-        "top1_agreement": [v / n for v in agree_sum],
-        "cross_entropy": [v / n for v in ce_sum],
+        "kl_to_final": [v / tokens for v in kl_sum],
+        "top1_agreement": [v / tokens for v in agree_sum],
+        "cross_entropy": [v / valid for v in ce_sum],
     }

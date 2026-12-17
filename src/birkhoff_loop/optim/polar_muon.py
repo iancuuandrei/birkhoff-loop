@@ -46,8 +46,7 @@ def polar_express_orthogonalize(
         raise ValueError(f"polar_express_orthogonalize expects 2D or 3D tensor, got {g.ndim}D")
 
     orig_dtype = g.dtype
-    # Use fp32 (TF32 Tensor Cores on Hopper/Blackwell) for Gram-NS so rank-deficient updates
-    # never suffer bf16 cancellation in `gram = (m_poly @ gram) @ m_poly`.
+    # Use fp32 for Gram-NS to reduce cancellation in rank-deficient updates.
     work_dtype = torch.float32 if (use_gram_ns or not g.is_cuda) else torch.bfloat16
     x = g.to(work_dtype)
 
@@ -226,21 +225,27 @@ def apply_qk_clip(
     alpha: float = 0.5,
     sync_peak: bool = False,
 ) -> float:
-    """Kimi K2 QK-Clip: branchless on-device rescaling of fused W_qkv Q/K slices."""
-    if threshold <= 0.0:
-        return 0.0
+    """Consume the step's causal logit bounds and rescale the effective Q/K gains."""
+    if not 0 <= alpha <= 1:
+        raise ValueError("alpha must be in [0, 1]")
     peak_t: torch.Tensor | None = None
     for mod in model.modules():
-        if hasattr(mod, "last_max_logit") and hasattr(mod, "w_qkv"):
-            cur = mod.last_max_logit
-            if not isinstance(cur, torch.Tensor):
-                cur = torch.tensor(float(cur), device=mod.w_qkv.weight.device)
-            peak_t = cur if peak_t is None else torch.maximum(peak_t, cur)
-            eta = torch.clamp(threshold / cur.clamp_min(1e-6), max=1.0).to(mod.w_qkv.weight.dtype)
-            q_end = mod.q_dim
-            k_end = mod.q_dim + mod.kv_dim
-            mod.w_qkv.weight[:q_end].mul_(eta.pow(alpha))
-            mod.w_qkv.weight[q_end:k_end].mul_(eta.pow(1.0 - alpha))
+        if not hasattr(mod, "last_max_logit") or not hasattr(mod, "w_qkv"):
+            continue
+        cur = mod.last_max_logit.clone()
+        mod.last_max_logit.zero_()
+        if threshold <= 0.0:
+            continue
+        peak_t = cur if peak_t is None else torch.maximum(peak_t, cur)
+        eta = threshold / cur.clamp_min(threshold)
+        if mod.use_qk_norm:
+            # Positive scaling of W before RMSNorm would be canceled.
+            q, k = mod.q_norm.weight, mod.k_norm.weight
+        else:
+            q = mod.w_qkv.weight[:mod.q_dim]
+            k = mod.w_qkv.weight[mod.q_dim : mod.q_dim + mod.kv_dim]
+        q.mul_(eta.pow(alpha))
+        k.mul_(eta.pow(1.0 - alpha))
     if peak_t is None or not sync_peak:
         return 0.0
     return float(peak_t.item())

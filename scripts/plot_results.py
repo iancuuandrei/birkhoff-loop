@@ -29,9 +29,9 @@ def plot_iso_flops_pareto(runs_root: Path, out_path: Path) -> None:
     if plotted == 0:
         plt.close(fig)
         return
-    ax.set_xlabel("Cumulative Active Training FLOPs (×10¹⁸)")
+    ax.set_xlabel("Estimated training FLOPs (×10¹⁸)")
     ax.set_ylabel("FineWeb Validation Cross-Entropy Loss")
-    ax.set_title("Iso-FLOPs Ablation Ladder — Birkhoff-Loop")
+    ax.set_title("Ablation Ladder — Birkhoff-Loop")
     ax.grid(True, alpha=0.25)
     ax.legend(frameon=False, fontsize=8.5)
     fig.tight_layout()

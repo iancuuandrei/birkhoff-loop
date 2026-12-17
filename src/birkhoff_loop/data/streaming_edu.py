@@ -9,6 +9,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from .partition import accepts_document
+
 
 class StreamingFineWebEduLoader:
     """Streams FineWeb-Edu (up to 100B+ tokens) on the fly with tiktoken in a background thread.
@@ -27,12 +29,14 @@ class StreamingFineWebEduLoader:
         skip_docs: int = 0,
         prefetch_batches: int = 16,
         tokenizer_name: str = "gpt2",
+        partition: str | None = None,
     ) -> None:
         self.batch_size = batch_size
         self.seq_len = seq_len
         self.dataset_name = dataset_name
         self.subset = subset
         self.split = split
+        self.partition = partition
         self.seed = seed
         self.docs_consumed = skip_docs
         self.tokenizer_name = tokenizer_name
@@ -41,8 +45,7 @@ class StreamingFineWebEduLoader:
             maxsize=prefetch_batches
         )
         self._stop_event = threading.Event()
-        self._thread = threading.Thread(target=self._worker, daemon=True)
-        self._thread.start()
+        self._thread: threading.Thread | None = None
 
     def _worker(self) -> None:
         try:
@@ -65,7 +68,7 @@ class StreamingFineWebEduLoader:
                 if self._stop_event.is_set():
                     return
                 text = doc.get("text", "")
-                if text:
+                if text and accepts_document(text, self.partition):
                     buf.append(eot)
                     buf.extend(tok.encode(text))
                 self.docs_consumed += 1
@@ -78,10 +81,14 @@ class StreamingFineWebEduLoader:
                     self._queue.put((x, y))
                     if self._stop_event.is_set():
                         return
+            self._queue.put(EOFError("Streaming dataset exhausted"))
         except BaseException as exc:
             self._queue.put(exc)
 
     def next_batch(self, device: torch.device | str = "cpu") -> tuple[torch.Tensor, torch.Tensor]:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._worker, daemon=True)
+            self._thread.start()
         item = self._queue.get()
         if isinstance(item, BaseException):
             raise item

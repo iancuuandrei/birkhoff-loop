@@ -30,13 +30,13 @@ def main() -> None:
     seq_len = args.seq_len or cfg.seq_len
 
     if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = True
         torch.cuda.reset_peak_memory_stats()
 
     raw_model = BirkhoffLoopLM(cfg.model, build_canonical_vocab=False).to(device)
     fp8_on = _maybe_enable_fp8(raw_model, args.fp8)
-    summary = raw_model.param_summary()
+    summary = raw_model.param_summary(seq_len)
     muon_opt, adamw_opt = build_optimizers(
         raw_model,
         muon_lr=cfg.muon_lr,
@@ -87,13 +87,13 @@ def main() -> None:
     dt = (time.perf_counter() - t0) / args.iters
 
     tok_per_sec = (bsz * seq_len) / dt
-    achieved_tflops = (tok_per_sec * summary["est_train_flops_per_token"]) / 1e12
+    estimated_tflops = (tok_per_sec * summary["est_train_flops_per_token"]) / 1e12
     peak_gb = (torch.cuda.max_memory_allocated() / 1e9) if device.type == "cuda" else 0.0
 
     print(
         f"preset={args.preset} | device={device} | compile={args.compile} | fp8={fp8_on}\n"
         f"batch={bsz} x seq={seq_len} ({bsz*seq_len:,} tok/step) | {dt*1000:.1f} ms/step\n"
-        f"throughput={tok_per_sec:,.0f} tok/s | achieved={achieved_tflops:.1f} TFLOPs | "
+        f"throughput={tok_per_sec:,.0f} tok/s | estimated={estimated_tflops:.1f} TFLOPs | "
         f"peak_vram={peak_gb:.2f} GB"
     )
 

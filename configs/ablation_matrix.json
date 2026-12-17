@@ -1,5 +1,5 @@
 {
-  "description": "Predeclared 5-way iso-FLOPs ablation ladder and 1.27B / 1.99B single-GPU Sparse MoE + Engram scaling presets",
+  "description": "Predeclared 5-way ablation ladder and 1.27B / 1.99B single-GPU Sparse MoE + Engram scaling presets",
   "ablations": [
     {
       "id": "A1",

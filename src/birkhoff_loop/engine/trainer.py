@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -72,7 +73,7 @@ def load_checkpoint(
 
 
 class Trainer:
-    """Single-GPU trainer engineered for zero-loss Colab sessions & iso-FLOPs ablations."""
+    """Single-GPU trainer engineered for restartable Colab sessions and ablations."""
 
     def __init__(
         self,
@@ -94,8 +95,14 @@ class Trainer:
         torch.manual_seed(cfg.seed)
         if self.device.type == "cuda":
             torch.cuda.manual_seed_all(cfg.seed)
-            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cuda.matmul.allow_tf32 = False  # preserve FP32 Gram recurrences
             torch.backends.cudnn.allow_tf32 = True
+
+        resume_path = self.out_dir / "latest.pt"
+        resume_state = None
+        if cfg.resume and resume_path.exists():
+            resume_state = torch.load(resume_path, map_location="cpu", weights_only=False)
+            cfg.model.routing_version = ModelConfig.from_dict(resume_state["model_config"]).routing_version
 
         self.raw_model = BirkhoffLoopLM(
             cfg.model,
@@ -103,7 +110,7 @@ class Trainer:
         ).to(self.device)
         self.fp8_active = _maybe_enable_fp8(self.raw_model, cfg.use_fp8)
 
-        self.summary = self.raw_model.param_summary()
+        self.summary = self.raw_model.param_summary(cfg.seq_len)
         self.muon_opt, self.adamw_opt = build_optimizers(
             self.raw_model,
             muon_lr=cfg.muon_lr,
@@ -147,8 +154,8 @@ class Trainer:
         self._swa_state: dict[str, torch.Tensor] | None = None
         self._swa_count: int = 0
 
-        if cfg.resume and (self.out_dir / "latest.pt").exists():
-            self._resume(self.out_dir / "latest.pt")
+        if resume_state is not None:
+            self._resume(resume_path, resume_state)
 
         if cfg.use_compile and self.device.type == "cuda":
             self.model: nn.Module = torch.compile(self.raw_model)
@@ -174,6 +181,7 @@ class Trainer:
                 initial_phase="stable" if is_train else "anneal",
                 prefetch_batches=64 if is_train else 8,
                 lazy_start=True,
+                partition=split,
             )
         if self.cfg.data_source == "fineweb_edu_stream":
             return StreamingFineWebEduLoader(
@@ -182,6 +190,7 @@ class Trainer:
                 dataset_name=self.cfg.hf_dataset,
                 subset=self.cfg.hf_subset,
                 split="train",
+                partition=split,
                 seed=self.cfg.seed + (0 if split == "train" else 999),
                 tokenizer_name=self.cfg.model.tokenizer_name,
             )
@@ -217,15 +226,15 @@ class Trainer:
         self._swa_count += 1
         if self._swa_state is None:
             self._swa_state = {
-                k: v.detach().float().cpu().clone()
+                k: (v.detach().float() if v.is_floating_point() else v.detach()).cpu().clone()
                 for k, v in self.raw_model.state_dict().items()
             }
             return
         inv_n = 1.0 / self._swa_count
         for k, v in self.raw_model.state_dict().items():
-            cur = v.detach().float().cpu()
+            cur = v.detach().cpu()
             if cur.is_floating_point():
-                self._swa_state[k].add_(cur - self._swa_state[k], alpha=inv_n)
+                self._swa_state[k].add_(cur.float() - self._swa_state[k], alpha=inv_n)
             else:
                 self._swa_state[k].copy_(cur)
 
@@ -281,14 +290,20 @@ class Trainer:
                 self.train_loader.state_dict() if hasattr(self.train_loader, "state_dict") else None
             ),
             "param_summary": self.summary,
+            "val_loader_state": self.val_loader.state_dict() if hasattr(self.val_loader, "state_dict") else None,
+            "entered_decay": self._entered_decay and tag != "pre_decay",
+            "loss_guard": (self._loss_ema, self._loss_var, self._loss_count, self.skipped_steps),
+            "swa_state": self._swa_state if tag == "latest" else None,
+            "swa_count": self._swa_count if tag == "latest" else 0,
+            "cpu_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None,
         }
         tmp = ckpt_path.with_suffix(".pt.tmp")
         torch.save(payload, tmp)
         tmp.replace(ckpt_path)
         return ckpt_path
 
-    def _resume(self, ckpt_path: Path) -> None:
-        payload = torch.load(ckpt_path, map_location=self.device, weights_only=False)
+    def _resume(self, ckpt_path: Path, payload: dict[str, Any]) -> None:
         cleaned = {k.replace("_orig_mod.", ""): v for k, v in payload["model_state"].items()}
         self.raw_model.load_state_dict(cleaned)
         if self.muon_opt is not None and payload.get("muon_state") is not None:
@@ -297,6 +312,17 @@ class Trainer:
         self.step = int(payload["step"])
         self.tokens_seen = int(payload["tokens_seen"])
         self.best_val_loss = float(payload.get("best_val_loss", float("inf")))
+        if "loss_guard" in payload:
+            self._loss_ema, self._loss_var, self._loss_count, self.skipped_steps = payload["loss_guard"]
+        self._entered_decay = payload.get("entered_decay", False)
+        self._swa_state = payload.get("swa_state")
+        self._swa_count = payload.get("swa_count", 0)
+        if payload.get("val_loader_state") is not None and hasattr(self.val_loader, "load_state_dict"):
+            self.val_loader.load_state_dict(payload["val_loader_state"])
+        if "cpu_rng" in payload:
+            torch.set_rng_state(payload["cpu_rng"])
+        if self.device.type == "cuda" and payload.get("cuda_rng") is not None:
+            torch.cuda.set_rng_state(payload["cuda_rng"], device=self.device)
         if payload.get("train_loader_state") is not None and hasattr(
             self.train_loader, "load_state_dict"
         ):
@@ -306,21 +332,25 @@ class Trainer:
     @torch.no_grad()
     def evaluate(self) -> dict[str, float]:
         self.raw_model.eval()
-        losses: list[float] = []
+        nll_sum, token_count = 0.0, 0
         telemetry_sample: dict[str, Any] | None = None
         for idx in range(self.cfg.eval_batches):
             x, y = self.val_loader.next_batch(self.device)
             with self._autocast():
                 out = self.raw_model(x, targets=y, return_telemetry=(idx == 0))
-            losses.append(float(out["loss"].item()))
+            valid = int((y != -100).sum().item())
+            nll_sum += float(out["loss"].item()) * valid
+            token_count += valid
             if idx == 0:
                 telemetry_sample = out.get("telemetry")
         self.raw_model.train()
 
-        val_loss = sum(losses) / max(1, len(losses))
+        if not token_count:
+            raise ValueError("Validation requires at least one supervised token")
+        val_loss = nll_sum / token_count
         metrics: dict[str, float] = {
             "val_loss": val_loss,
-            "val_ppl": math.exp(min(20.0, val_loss)),
+            "val_ppl": math.inf if val_loss > math.log(sys.float_info.max) else math.exp(val_loss),
         }
         if telemetry_sample is not None:
             norms = telemetry_sample.get("visit_norms", [])
@@ -353,7 +383,7 @@ class Trainer:
         swa_start = self.schedule.stable_end + (
             int(0.6 * self.schedule.decay_steps) if self.schedule.decay_steps >= 10 else 0
         )
-        swa_window = max(1, target_steps - swa_start)
+        swa_window = max(1, self.schedule.total_steps - swa_start)
         swa_stride = max(1, swa_window // 10)
         while self.step < target_steps:
             t0 = time.perf_counter()
@@ -372,9 +402,9 @@ class Trainer:
             self.adamw_opt.zero_grad(set_to_none=True)
 
             accum_loss_t = torch.zeros((), device=self.device, dtype=torch.float32)
-            for micro_idx in range(self.cfg.grad_accum_steps):
+            for _ in range(self.cfg.grad_accum_steps):
                 x, y = self.train_loader.next_batch(self.device)
-                track_qk = (micro_idx == 0) and (self.cfg.qk_clip_threshold > 0.0)
+                track_qk = self.cfg.qk_clip_threshold > 0.0
                 with self._autocast():
                     out = self.model(x, targets=y, track_max_logit=track_qk)
                     loss = out["loss"] / self.cfg.grad_accum_steps
@@ -396,6 +426,9 @@ class Trainer:
 
             if skipped:
                 self.skipped_steps += 1
+                apply_qk_clip(self.raw_model, threshold=0.0)
+                for mod in self._moe_modules:
+                    mod.accum_counts.zero_()
                 peak_qk = 0.0
                 print(
                     f"  [skip-step] step {next_step} skipped! loss={accum_loss:.4f} "
@@ -425,7 +458,7 @@ class Trainer:
                 and (not skipped)
                 and (cur_phase == "decay")
                 and (self.step >= swa_start)
-                and (((self.step - swa_start) % swa_stride == 0) or (self.step == target_steps))
+                and (((self.step - swa_start) % swa_stride == 0) or (self.step == self.schedule.total_steps))
             ):
                 self._update_swa()
 
@@ -439,7 +472,7 @@ class Trainer:
                     "lr_mult": lr_mult,
                     "phase": cur_phase,
                     "skipped": skipped,
-                    "peak_qk_logit": peak_qk,
+                    "peak_qk_logit_bound": peak_qk,
                     "tok_per_sec": tok_per_sec,
                 }
                 self._log_jsonl(rec)
@@ -470,7 +503,7 @@ class Trainer:
             if self.step % self.cfg.save_interval == 0 or self.step == target_steps:
                 self._save("latest")
 
-        swa_val = self._finalize_swa()
+        swa_val = self._finalize_swa() if self.step >= self.schedule.total_steps else None
         return {
             "final_step": self.step,
             "tokens_seen": self.tokens_seen,

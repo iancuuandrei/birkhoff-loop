@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from .partition import accepts_document
 from .tokenizer import get_tokenizer
 
 
@@ -136,12 +137,14 @@ class CuratedWSDMixLoader:
         tokenize_batch_docs: int = 32,
         lazy_start: bool = False,
         custom_iterators: dict[str, Any] | None = None,
+        partition: str | None = None,
     ) -> None:
         if mix_preset not in WSD_MIX_PRESETS:
             raise ValueError(f"Unknown mix_preset '{mix_preset}'. Available: {', '.join(WSD_MIX_PRESETS)}")
         self.batch_size = batch_size
         self.seq_len = seq_len
         self.mix_preset = mix_preset
+        self.partition = partition
         self.tokenizer_name = tokenizer_name
         self.seed = seed
         self._phase = initial_phase
@@ -275,7 +278,7 @@ class CuratedWSDMixLoader:
 
                 pref = CURATED_SOURCES[chosen].text_field if chosen in CURATED_SOURCES else "text"
                 text = _extract_text(doc, pref) if isinstance(doc, dict) else str(doc)
-                if text:
+                if text and accepts_document(text, self.partition):
                     pending_texts.append(text)
                 self.docs_consumed += 1
 

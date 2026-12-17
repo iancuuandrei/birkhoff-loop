@@ -5,7 +5,7 @@ Automates the complete research lifecycle from a single command or single Colab 
   2. Native C++20 + OpenMP compilation check
   3. Resumable dataset ingestion (`kjj0/fineweb10B-gpt2` or synthetic smoke shards) + C++20 audit
   4. Fast local NVMe SSD staging (Drive -> `/content/data`)
-  5. Iso-FLOPs 5-way ablation ladder and/or Hero 1.26B / Beast 2.0B Sparse MoE WSD training
+  5. 5-way ablation ladder and/or Hero 1.26B / Beast 2.0B Sparse MoE WSD training
      with atomic checkpoint resume & automatic OOM micro-batch backoff
   6. Full automated evaluation: val loss, per-sequence losses, loop extrapolation (K=1..5),
      2/4/8-hop pointer chasing, zero-shot benchmarks (HellaSwag/PIQA/ARC-Easy), 32-visit Tuned Lens
@@ -17,6 +17,7 @@ Automates the complete research lifecycle from a single command or single Colab 
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import math
 import os
@@ -656,13 +657,16 @@ class AutopilotRunner:
                     )
                     cfg.model.gradient_checkpointing = True
                 elif cfg.micro_batch_size > 1:
+                    sequences = cfg.micro_batch_size * cfg.grad_accum_steps
                     new_mbs = max(1, cfg.micro_batch_size // 2)
+                    while sequences % new_mbs:
+                        new_mbs -= 1
                     print(
                         f"[autopilot][warn] CUDA OOM on `{preset_name}` (attempt {attempt + 1}); "
                         f"halving micro_batch_size {cfg.micro_batch_size} -> {new_mbs} (keeping torch.compile=True)"
                     )
                     cfg.micro_batch_size = new_mbs
-                    cfg.grad_accum_steps *= 2
+                    cfg.grad_accum_steps = sequences // new_mbs
                 else:
                     print(
                         f"[autopilot][warn] CUDA OOM on `{preset_name}` at mbs=1; disabling torch.compile as last resort"
@@ -713,8 +717,10 @@ class AutopilotRunner:
         stage_key = f"eval:{preset_name}"
         eval_json = self.eval_dir / f"{preset_name}_eval.json"
         if self._stage_done(stage_key) and eval_json.exists():
-            print(f"[autopilot] Skipping completed eval stage `{preset_name}`.")
-            return json.loads(eval_json.read_text(encoding="utf-8"))
+            cached = json.loads(eval_json.read_text(encoding="utf-8"))
+            if "sequence_digest" in cached:
+                print(f"[autopilot] Skipping completed eval stage `{preset_name}`.")
+                return cached
 
         model, _ = load_checkpoint(ckpt_path, device=device)
         model.eval()
@@ -740,7 +746,11 @@ class AutopilotRunner:
 
         # 1. Exact per-sequence validation cross-entropy (for paired moving-block bootstrap)
         seq_losses: list[float] = []
+        digest = hashlib.sha256()
         for x_cpu, y_cpu in eval_batches:
+            digest.update(str(tuple(x_cpu.shape)).encode())
+            digest.update(x_cpu.numpy().tobytes())
+            digest.update(y_cpu.numpy().tobytes())
             x = x_cpu.to(device, non_blocking=True)
             y = y_cpu.to(device, non_blocking=True)
             with amp_ctx:
@@ -757,9 +767,10 @@ class AutopilotRunner:
             "preset": preset_name,
             "tokenizer": model.cfg.tokenizer_name,
             "checkpoint": ckpt_path,
-            "param_summary": model.param_summary(),
+            "param_summary": model.param_summary(eval_batches[0][0].size(1) if eval_batches else None),
+            "sequence_digest": digest.hexdigest(),
             "val_loss": val_loss,
-            "val_ppl": math.exp(min(20.0, val_loss)) if math.isfinite(val_loss) else float("nan"),
+            "val_ppl": math.inf if val_loss > math.log(sys.float_info.max) else math.exp(val_loss),
             "seq_losses": seq_losses,
         }
 
@@ -854,7 +865,9 @@ class AutopilotRunner:
         stage_key = f"lens:{preset_name}"
         out_json = self.eval_dir / f"{preset_name}_tuned_lens.json"
         if self._stage_done(stage_key) and out_json.exists():
-            return json.loads(out_json.read_text(encoding="utf-8"))
+            cached = json.loads(out_json.read_text(encoding="utf-8"))
+            if cached.get("kl_unit") == "nats_per_token":
+                return cached
 
         model, _ = load_checkpoint(ckpt_path, device=device)
         seq_len = min(512, model.cfg.max_seq_len)
@@ -914,21 +927,25 @@ class AutopilotRunner:
         )
         if candidate_key is None or len(eval_reports) < 2:
             return {}
-        cand_losses = np.asarray(eval_reports[candidate_key].get("seq_losses", []), dtype=np.float64)
-        if cand_losses.size < 4:
-            return {}
-
+        pairs = [(candidate_key, key) for key in eval_reports if key != candidate_key]
+        if "ablation-mhc-loop" in eval_reports and "ablation-loop" in eval_reports:
+            pairs.append(("ablation-mhc-loop", "ablation-loop"))
         comparisons: dict[str, Any] = {}
-        for other_key, rep in eval_reports.items():
-            if other_key == candidate_key:
+        for candidate, baseline in pairs:
+            a, b = eval_reports[candidate], eval_reports[baseline]
+            if (
+                a.get("tokenizer") != b.get("tokenizer")
+                or not a.get("sequence_digest")
+                or a["sequence_digest"] != b.get("sequence_digest")
+            ):
                 continue
-            other_losses = np.asarray(rep.get("seq_losses", []), dtype=np.float64)
-            n = min(cand_losses.size, other_losses.size)
-            if n < 4:
+            left = np.asarray(a.get("seq_losses", []), dtype=np.float64)
+            right = np.asarray(b.get("seq_losses", []), dtype=np.float64)
+            n = left.size
+            if n < 4 or left.shape != right.shape:
                 continue
-            diffs = cand_losses[:n] - other_losses[:n]
-            comparisons[f"{candidate_key}_vs_{other_key}"] = paired_block_bootstrap(
-                diffs,
+            comparisons[f"{candidate}_vs_{baseline}"] = paired_block_bootstrap(
+                left - right,
                 block_len=min(32, max(2, n // 4)),
                 n_replicates=self.cfg.bootstrap_replicates,
                 seed=42,
@@ -953,7 +970,7 @@ class AutopilotRunner:
 
         self.plots_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Iso-FLOPs Pareto curve across runs
+        # 1. Pareto curve across runs
         fig, ax = plt.subplots(figsize=(7.5, 4.5), dpi=160)
         plotted = 0
         for run_dir in sorted(self.runs_dir.iterdir()) if self.runs_dir.exists() else []:
@@ -970,9 +987,9 @@ class AutopilotRunner:
                 ax.plot(flops, vals, marker="o", markersize=3, linewidth=2.0, label=run_dir.name)
                 plotted += 1
         if plotted > 0:
-            ax.set_xlabel("Cumulative Active Training FLOPs (×10¹⁸)")
+            ax.set_xlabel("Estimated training FLOPs (×10¹⁸)")
             ax.set_ylabel("Validation Cross-Entropy Loss")
-            ax.set_title("Iso-FLOPs Ablation Ladder — Birkhoff-Loop")
+            ax.set_title("Ablation Ladder — Birkhoff-Loop")
             ax.grid(True, alpha=0.25)
             ax.legend(frameon=False, fontsize=8.5)
             fig.tight_layout()
@@ -1073,9 +1090,9 @@ class AutopilotRunner:
         if bootstrap:
             lines += [
                 "",
-                "## 2. Paired Moving-Block Bootstrap Significance (Candidate − Baseline)",
+                "## 2. Paired moving-block bootstrap (Candidate − Baseline)",
                 "",
-                "| Comparison | Mean Δ Loss | 95% CI | One-Sided p-value |",
+                "| Comparison | Mean Δ Loss | 95% CI | Centered one-sided p (unadjusted) |",
                 "| :--- | :---: | :---: | :---: |",
             ]
             for pair, stat in bootstrap.items():
@@ -1202,9 +1219,20 @@ class AutopilotRunner:
             if self.cfg.mode != "smoke-test":
                 try:
                     gpt2_tok = get_tokenizer("gpt2")
-                    for x_cpu, _ in shared_val_batches[: max(1, min(8, len(shared_val_batches)))]:
-                        for row in x_cpu.tolist():
-                            raw_bpb_texts.append(gpt2_tok.decode(row))
+                    # Decode contiguous documents rather than individual rows. A BPE
+                    # boundary can bisect UTF-8, and EOT is a marker, not literal text.
+                    sample = shared_val_batches[:8]
+                    doc_ids: list[int] = []
+                    for x_cpu, _ in sample:
+                        for token in x_cpu.flatten().tolist():
+                            if token == gpt2_tok.eot_id:
+                                if doc_ids:
+                                    raw_bpb_texts.append(gpt2_tok.decode(doc_ids))
+                                    doc_ids.clear()
+                            else:
+                                doc_ids.append(token)
+                    if doc_ids:
+                        raw_bpb_texts.append(gpt2_tok.decode(doc_ids))
                 except Exception:
                     raw_bpb_texts = []
 
@@ -1219,8 +1247,10 @@ class AutopilotRunner:
             if self.cfg.compare_olmicro and self.cfg.mode != "smoke-test":
                 ref_json = self.eval_dir / "olmicro_ref_eval.json"
                 if self._stage_done("eval:olmicro_ref") and ref_json.exists():
-                    olmicro_ref = json.loads(ref_json.read_text(encoding="utf-8"))
-                else:
+                    cached = json.loads(ref_json.read_text(encoding="utf-8"))
+                    if cached.get("evaluation_version") == 2:
+                        olmicro_ref = cached
+                if olmicro_ref is None:
                     try:
                         print(
                             f"[autopilot] Evaluating external reference {self.cfg.olmicro_repo}@{self.cfg.olmicro_revision}..."

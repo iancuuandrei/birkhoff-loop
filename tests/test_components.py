@@ -134,7 +134,7 @@ def test_dion3_gram_ns_equivalence_fractional_updates_and_qk_clip():
 
     # 3. Branchless QK-Clip on fused DIFF V2 W_qkv (scales Q and K slices, preserves V!)
     attn = QwenGatedAttention(
-        d_model=32, n_heads=4, n_kv_heads=2, head_dim=8, attention_type="diff_v2"
+        d_model=32, n_heads=4, n_kv_heads=2, head_dim=8, attention_type="diff_v2", use_qk_norm=False
     )
     q_end = attn.q_dim
     k_end = attn.q_dim + attn.kv_dim

@@ -3,7 +3,7 @@
 ## 1. Two-Track Pretraining & Tokenizer Strategy
 
 ### Track A — Controlled Architecture Ablations (`kjj0/fineweb10B-gpt2`, `GPT-2` 50,304)
-Used for the strict 5-way iso-FLOPs ablation ladder (`A1`–`A5`) with direct `modded-nanogpt` benchmark compatibility:
+Used for the five-way ablation ladder (`A1`–`A5`) with direct `modded-nanogpt` benchmark compatibility:
 
 - **Format:** Exact `llm.c` / `modded-nanogpt` binary specification:
   - Bytes `0..1023`: `256 × int32` header (`header[0] == 20240520` magic, `header[1] == 1` version, `header[2] == num_tokens`).
@@ -25,6 +25,7 @@ Used for `scale-1.2b-moe` (15B tokens) and `scale-2.0b-moe` (30B tokens) to maxi
   - **`permissive_wsd`** *(100% commercially permissive ODC-By / CC-BY-4.0 alternative)*:
     - **Stage 1 (Stable):** `40%` `mlfoundations/dclm-baseline-1.0` + `35%` `fineweb-edu` + `15%` `opc-fineweb-code-corpus` + `10%` `finemath-4plus`.
     - **Stage 2 (Annealing):** `25%` `fineweb-edu` + `15%` `dclm-baseline-1.0` + `15%` `cosmopedia-v2` + `25%` `finemath-4plus` + `20%` `opc-fineweb-code-corpus`.
+  - The trainer partitions exact extracted UTF-8 text with a deterministic 64-bit BLAKE2b digest modulo 20. Remainder zero goes to validation and all others to training. This holds across sources, phases and shuffle seeds. It does not remove near duplicates or prove independence from external test sets. Percentages above are source draw probabilities per document. Actual token fractions depend on document length.
   - Resilient per-source fallback automatically redistributes weights if any streaming source experiences a transient Hugging Face hub error.
 
 ---
@@ -36,27 +37,21 @@ Every architectural component is unit-tested to verify **zero future-token leaka
 1. **`SmearGate`:** Shifts strictly by $+1$ token with left zero-padding (or `PassCache.smear_state`); never reads $t+1$.
 2. **Attention (`DIFF V2` / GQA):** Strictly causal SDPA mask (including multi-token chunked decode offsets).
 3. **`CausalShortConv` (`sconv` / Canon-4):** Left-padded by `k - 1 = 3` zeros (or rolling `conv_state`); never reads $t+1$.
-4. **`EngramMemory`:** $`N`$-gram hashes at position $`t`$ depend exclusively on $`(\tilde{x}_{t - o + 1}, \dots, \tilde{x}_t)`$ left-padded with `0`.
+4. **`EngramMemory`:** $`N`$-gram hashes at position $`t`$ depend exclusively on $`(\tilde{x}_{t - o + 1}, \dots, \tilde{x}_t)`$ left-padded with a dedicated sentinel in routing version 2.
 5. **`mHC-lite`, `Peri-Norm`, & `Block AttnRes`:** Strictly token-wise across streams and depth; zero cross-token mixing.
 
 ---
 
-## 3. Gold-Standard Small-Model Evaluation & Interpretability Suite
+## 3. Evaluation and interpretation
 
-1. **Iso-FLOPs Validation Loss & Perplexity:** Logged against cumulative active training FLOPs (`6 * N_eff_non_emb * tokens_seen`) in `metrics.jsonl` (with `z-loss` strictly disabled during eval).
-2. **Cross-Tokenizer UTF-8 Bits-Per-Byte (`evaluate_bpb` in `engine/zeroshot.py`):** Scores identical held-out raw UTF-8 validation documents, enabling exact apples-to-apples comparison across `GPT-2`, `SmolLM2`, and `Dolma2` (`Olmicro-275M`).
-3. **6-Task Cloze-Formulation (CF) Suite + Centered CORE Score (`engine/zeroshot.py`):** Evaluates `HellaSwag`, `PIQA`, `ARC-Easy`, `ARC-Challenge`, `WinoGrande`, and `MMLU-Cloze` (full answer completion with UTF-8 byte-length normalization — avoiding the random-chance floor of letter-only MCF on small models) plus a chance-centered aggregate CORE score.
-4. **Iso-Token External Reference Comparator (`--compare-olmicro`):** Benchmarks Ai2's **`allenai/olmicro-275m-base` (`revision="stage1-step0001000"`, 2.62B tokens)** on the exact same UTF-8 BPB documents and 6-task CF suite.
-5. **C++20 Paired Moving-Block Bootstrap (`native/__init__.py`):** Evaluates 10,000 block-bootstrap replicates on identical validation sequences to report exact $`\Delta\mathrm{loss}`$, 95% CI, and one-sided $`p`$-values across `A1`–`A5`.
-6. **Zero-Retraining Loop Extrapolation (`K = 1..5`), Multi-Hop Depth (2/4/8 hops), & 32-Visit Tuned Lens:** Quantifies test-time compute scaling, relational pointer-chasing depth, and per-visit convergence telemetry (`visit_norms`, `mhc_h_res`, `attn_res_weights`, `engram_gates`).
+1. Validation averages negative log-likelihood over supervised tokens and omits training penalties. Perplexity is the exponential of that mean. `cum_flops` uses the configured sequence length and the [training cost estimate](MATHEMATICAL_MODEL.md#7-optimizer-and-cost-accounting). Old logs used a smaller proxy.
+2. BPB scores all encoded tokens of each nonempty sample, using a start marker for the first prediction. Autopilot decodes contiguous GPT-2 sample text split on EOT markers. The sample can include document fragments at its edges. Tokenizer normalization and window boundaries may change the result.
+3. Cloze evaluation uses byte-normalized completion scores. Centered CORE accounts for the number of choices per example. Missing tasks change the set being averaged.
+4. Moving-block comparisons require identical tokenizers and sequence digests. The main candidate is compared with eligible baselines. When available, A4 is also compared directly with A3. Intervals describe sampled validation sequences conditional on fixed checkpoints.
+5. The pass sweep uses at most eight validation batches per model. The pointer probe encodes the requested hop count in its answer marker. The tuned lens reports KL in nats per token. For independent evaluation, reserve examples excluded from training, probe fitting and checkpoint selection.
 
----
+## 4. Checkpoint recovery
 
-## 4. Fault Tolerance, WSD Branching & Autopilot Recovery
+`latest.pt` records model and optimizer states, step and token counts, supported loader cursors, Torch RNG, the loss-spike guard and decay-tail averaging state. `pre_decay.pt` captures the transition before switching mixtures. `best.pt` and `swa.pt` support evaluation. Checkpoint writes use a temporary file followed by replacement.
 
-- **Atomic Checkpoints:** Every save writes to `*.pt.tmp` and atomically renames (`tmp.replace(ckpt_path)`):
-  - `latest.pt` (step, tokens, optimizer states, loader cursor),
-  - `best.pt` (lowest val loss — auto-promoted from `swa.pt` when SWA wins),
-  - `pre_decay.pt` (saved automatically at the WSD stable $\to$ decay boundary for multi-mix annealing / model souping),
-  - `swa.pt` (zero-GPU-VRAM CPU SWA average over the WSD decay tail).
-- **Autopilot State Machine (`pipeline_state.json`):** Persists stage completion on Google Drive so re-running `00_colab_autopilot_e2e.ipynb` after any 12h Colab disconnect skips finished stages and resumes training at the exact step.
+Shard cursors support deterministic restoration with unchanged data and batching. Streamed loaders do not serialize prefetched text or token buffers. Curated streaming advances its shuffle seed on restart. A restored step count alone cannot guarantee an identical continuation. Use a fresh run directory for new experiments to avoid mixing old training or evaluation artifacts with corrected runs.

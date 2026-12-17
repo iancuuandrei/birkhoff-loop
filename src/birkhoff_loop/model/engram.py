@@ -58,6 +58,7 @@ class EngramMemory(nn.Module):
         gate_bias_init: float = -3.0,
         norm_eps: float = 1e-6,
         canonical_map: torch.Tensor | None = None,
+        hash_version: int = 2,
     ) -> None:
         super().__init__()
         if engram_dim % num_heads != 0:
@@ -67,7 +68,10 @@ class EngramMemory(nn.Module):
         self.engram_dim = engram_dim
         self.num_heads = num_heads
         self.head_dim = engram_dim // num_heads
+        if table_size < 1 or not orders or min(orders) < 1 or hash_version not in (1, 2):
+            raise ValueError("Engram requires positive table size and orders and hash version 1 or 2")
         self.table_size = table_size
+        self.hash_version = hash_version
         self.orders = orders
         self.max_order = max(orders)
         self.total_heads = len(orders) * num_heads
@@ -116,7 +120,7 @@ class EngramMemory(nn.Module):
         bsz, seq_len = token_ids.shape
         canon = self.canonical_map[token_ids.clamp(0, self.vocab_size - 1)]  # [B, T]
         global_idx = fast_engram_hash(
-            canon, self.hash_mults, self.hash_active, self.head_offsets, self.table_size
+            canon, self.hash_mults, self.hash_active, self.head_offsets, self.table_size, self.hash_version
         )
         gathered = self.tables(global_idx)  # [B, T, total_heads, head_dim]
         return gathered.reshape(bsz, seq_len, self.total_heads * self.head_dim)

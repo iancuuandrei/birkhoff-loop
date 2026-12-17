@@ -66,6 +66,37 @@ def _model_max_seq_len(model: nn.Module) -> int:
     return 1024
 
 
+def _start_id(model: nn.Module, encode_fn: Callable, explicit: int | None) -> int:
+    if explicit is not None:
+        return explicit
+    # Packed pretraining uses an EOT marker before each document.
+    eot = getattr(getattr(encode_fn, "__self__", None), "eot_id", None)
+    if eot is not None:
+        return int(eot)
+    config = getattr(model, "config", None)
+    for name in ("bos_token_id", "eos_token_id"):
+        token = getattr(config, name, None)
+        if isinstance(token, int):
+            return token
+    return 0  # Synthetic encoders without special-token metadata.
+
+
+def _completion_nll(model, context, ending, limit, device, passes):
+    """Score each completion token once, retaining as much prefix as fits per chunk."""
+    if limit < 1 or not context or not ending:
+        raise ValueError("Scoring requires positive context length, a prefix and a completion")
+    ids = context + ending
+    total = 0.0
+    for start in range(len(context), len(ids), limit):
+        stop = min(start + limit, len(ids))
+        chunk = ids[max(0, stop - limit - 1) : stop]
+        seq = torch.tensor(chunk, dtype=torch.long, device=device).unsqueeze(0)
+        n = stop - start
+        logits = _forward_logits(model, seq[:, :-1], num_passes_override=passes)
+        total += F.cross_entropy(logits[0, -n:].float(), seq[0, -n:], reduction="sum").item()
+    return total
+
+
 @torch.no_grad()
 def evaluate_bpb(
     model: nn.Module,
@@ -74,6 +105,7 @@ def evaluate_bpb(
     device: torch.device | str = "cpu",
     max_seq_len: int | None = None,
     num_passes_override: int | None = None,
+    start_token_id: int | None = None,
 ) -> dict[str, float]:
     """Compute exact tokenizer-agnostic UTF-8 Bits-Per-Byte (BPB) over raw UTF-8 strings.
 
@@ -92,37 +124,18 @@ def evaluate_bpb(
     total_tokens = 0
     total_utf8_bytes = 0
 
+    start_id = _start_id(model, encode_fn, start_token_id)
     for text in texts:
         if not text:
             continue
-        full_ids = encode_fn(text)
-        doc_bytes = len(text.encode("utf-8"))
-        if doc_bytes == 0 or len(full_ids) < 2:
-            continue
+        ids = encode_fn(text)
+        with amp_ctx:
+            total_nll_nats += _completion_nll(model, [start_id], ids, limit, dev, num_passes_override)
+        total_tokens += len(ids)
+        total_utf8_bytes += len(text.encode("utf-8"))
 
-        stride = max(1, limit - 1)
-        doc_nll = 0.0
-        doc_toks = 0
-        for start in range(0, len(full_ids) - 1, stride):
-            chunk = full_ids[start : start + limit]
-            if len(chunk) < 2:
-                break
-            x = torch.tensor(chunk[:-1], dtype=torch.long, device=dev).unsqueeze(0)
-            y = torch.tensor(chunk[1:], dtype=torch.long, device=dev).unsqueeze(0)
-            with amp_ctx:
-                logits = _forward_logits(model, x, num_passes_override=num_passes_override)
-            nll = F.cross_entropy(
-                logits.float().reshape(-1, logits.size(-1)),
-                y.reshape(-1),
-                reduction="sum",
-            )
-            doc_nll += float(nll.item())
-            doc_toks += len(chunk) - 1
-
-        total_nll_nats += doc_nll
-        total_tokens += doc_toks
-        total_utf8_bytes += doc_bytes
-
+    if not total_tokens:
+        raise ValueError("No text to score")
     bpb = total_nll_nats / (math.log(2.0) * max(1, total_utf8_bytes))
     mean_nats_per_tok = total_nll_nats / max(1, total_tokens)
     return {
@@ -155,31 +168,18 @@ def evaluate_multiple_choice(
     total = 0
     max_len = _model_max_seq_len(model)
 
+    chance_sum = 0.0
     for ex in examples:
-        ctx_ids = encode_fn(ex.context)
+        if len(ex.endings) < 2 or not 0 <= ex.label < len(ex.endings):
+            raise ValueError("Multiple choice requires two or more choices and a valid label")
+        chance_sum += 1.0 / len(ex.endings)
+        ctx_ids = encode_fn(ex.context) or [_start_id(model, encode_fn, None)]
         raw_scores: list[float] = []
         norm_scores: list[float] = []
 
         for ending in ex.endings:
-            end_ids = encode_fn(ending)
-            if not end_ids:
-                raw_scores.append(float("-inf"))
-                norm_scores.append(float("-inf"))
-                continue
-            full = (ctx_ids + end_ids)[-max_len:]
-            n_end = min(len(end_ids), len(full) - 1)
-            if n_end <= 0:
-                raw_scores.append(float("-inf"))
-                norm_scores.append(float("-inf"))
-                continue
-
-            x = torch.tensor(full[:-1], dtype=torch.long, device=dev).unsqueeze(0)
-            y = torch.tensor(full[1:], dtype=torch.long, device=dev).unsqueeze(0)
             with amp_ctx:
-                logits = _forward_logits(model, x, num_passes_override=num_passes_override)
-            log_probs = F.log_softmax(logits.float(), dim=-1)
-            tok_lp = log_probs.gather(-1, y.unsqueeze(-1)).squeeze(-1)[0, -n_end:]
-            score = float(tok_lp.sum().item())
+                score = -_completion_nll(model, ctx_ids, encode_fn(ending), max_len, dev, num_passes_override)
             raw_scores.append(score)
             # Byte-length normalization (OLMES-style, tokenizer-agnostic)
             norm_scores.append(score / max(1, len(ending.encode("utf-8"))))
@@ -192,9 +192,12 @@ def evaluate_multiple_choice(
             correct_norm += 1
         total += 1
 
-    denom = max(1, total)
+    if not total:
+        raise ValueError("No examples to score")
+    denom = total
     return {
         "n_examples": float(total),
+        "chance": chance_sum / denom,
         "acc": correct_raw / denom,
         "acc_norm": correct_norm / denom,
     }
@@ -210,7 +213,7 @@ def compute_centered_core_score(task_results: dict[str, dict[str, float]]) -> fl
     for task, metrics in task_results.items():
         if not isinstance(metrics, dict) or "acc_norm" not in metrics:
             continue
-        chance = TASK_CHANCE_BASELINES.get(task, 0.25)
+        chance = metrics.get("chance", TASK_CHANCE_BASELINES.get(task, 0.25))
         centered.append((float(metrics["acc_norm"]) - chance) / max(1e-6, 1.0 - chance))
     return float(sum(centered) / len(centered)) if centered else 0.0
 
@@ -370,12 +373,14 @@ def evaluate_hf_reference(
         return tok.encode(s, add_special_tokens=False)
 
     report: dict[str, Any] = {
+        "evaluation_version": 2,
         "repo_id": repo_id,
         "revision": revision,
         "n_params": sum(p.numel() for p in model.parameters()),
     }
     if raw_bpb_texts:
-        report["bpb"] = evaluate_bpb(model, raw_bpb_texts, encode_fn=_enc, device=dev)
+        start = tok.bos_token_id if tok.bos_token_id is not None else tok.eos_token_id
+        report["bpb"] = evaluate_bpb(model, raw_bpb_texts, encode_fn=_enc, device=dev, start_token_id=start)
     if tasks:
         report["zeroshot"] = run_zeroshot_suite(
             model,

@@ -8,7 +8,7 @@ from typing import Any
 
 @dataclass
 class ModelConfig:
-    """Architecture configuration for Birkhoff-Loop and iso-FLOPs baselines."""
+    """Architecture configuration for Birkhoff-Loop and baselines."""
 
     # Vocabulary, tokenizer & sequence length (GPT-2 50304 for FineWeb10B; SmolLM2 49152 for Hero)
     tokenizer_name: str = "gpt2"
@@ -77,6 +77,7 @@ class ModelConfig:
     engram_table_size: int = 65537
     engram_orders: tuple[int, ...] = (2, 3)
     engram_gate_bias_init: float = -3.0
+    routing_version: int = 2  # v1 checkpoints use linear Engram hashes and two extra depth modules
 
     # Sparse MoE (Grouped-MM Hopper/Blackwell + aux-loss-free load balancing)
     use_moe: bool = False
@@ -115,6 +116,7 @@ class ModelConfig:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ModelConfig:
         d = dict(data)
+        d.setdefault("routing_version", 1)
         if "engram_layers" in d:
             d["engram_layers"] = tuple(d["engram_layers"])
         if "engram_orders" in d:
@@ -188,7 +190,7 @@ class TrainConfig:
 
 
 def _make_presets() -> dict[str, TrainConfig]:
-    """Curated 5-way iso-FLOPs ablation ladder + 1.27B / 1.99B single-GPU scaling presets."""
+    """Curated 5-way ablation ladder + 1.27B / 1.99B single-GPU scaling presets."""
     base_ablation = dict(
         d_model=768,
         n_heads=12,

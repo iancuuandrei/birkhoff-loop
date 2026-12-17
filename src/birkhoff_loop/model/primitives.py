@@ -284,9 +284,12 @@ class QwenGatedAttention(nn.Module):
 
         if track_max_logit and self.training:
             with torch.no_grad():
-                q_max_norm = q.float().norm(dim=-1).max()
-                k_max_norm = k.float().norm(dim=-1).max()
-                self.last_max_logit.copy_(q_max_norm * k_max_norm / (self.head_dim**0.5))
+                # Cauchy bound for each query and its own causal GQA group.
+                # Aggregate across repeated visits and all microbatches in this step.
+                q_norm = q.float().norm(dim=-1).reshape(bsz, self.n_kv_heads, self.n_rep, seq_len)
+                k_peak = k.float().norm(dim=-1).cummax(dim=-1).values[:, :, offset:]
+                bound = (q_norm.amax(dim=2) * k_peak).amax() / (self.head_dim**0.5)
+                self.last_max_logit.copy_(torch.maximum(self.last_max_logit, bound))
 
         is_causal = kv_cache is None or (offset == 0 and seq_len > 1)
         attn_mask = None

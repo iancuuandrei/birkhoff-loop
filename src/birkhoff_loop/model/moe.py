@@ -86,10 +86,9 @@ class SparseMoE(nn.Module):
 
         selection_scores = probs + self.expert_bias.float()
         topk_idx = torch.topk(selection_scores, k=self.top_k, dim=-1).indices  # [N, K]
-        topk_weights = probs.gather(-1, topk_idx)
-        topk_weights = (topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)).to(
-            x.dtype
-        )
+        # A bias can select experts whose global probabilities underflow.
+        # Softmax over their original logits gives the same conditional weights.
+        topk_weights = F.softmax(logits.float().gather(-1, topk_idx), dim=-1).to(x.dtype)
 
         flat_experts = topk_idx.reshape(-1)  # [N * K]
         flat_weights = topk_weights.reshape(-1)  # [N * K]

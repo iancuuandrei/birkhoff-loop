@@ -3,8 +3,8 @@
 Generates exact k-hop pointer-chasing / permutation chains in token ID space:
     [edges in shuffled order: u_1 -> v_1, u_2 -> v_2, ...] [QUERY] [start_node] [HOPS=k] -> [target_node]
 
-Directly measures whether looped depth (Inkling + mHC + Block AttnRes) scales reasoning
-depth further than iso-param shallow non-looped transformers!
+The last input symbol encodes the requested hop count, so a graph and
+start node can have different targets without contradictory input labels.
 """
 
 from __future__ import annotations
@@ -41,6 +41,14 @@ def generate_multihop_batch(
     override is requested), falling back seamlessly to pure PyTorch.
     """
     n = cfg.num_nodes
+    if n < 1 or cfg.hops < 0:
+        raise ValueError("Pointer chasing needs a positive node count and nonnegative hop count")
+    if seed is not None and generator is None and not use_native:
+        generator = torch.Generator().manual_seed(seed)
+    # Reserve one answer marker per hop count, skipping the contiguous node IDs.
+    marker = cfg.answer_token + cfg.hops
+    if marker >= cfg.vocab_offset:
+        marker += n
     seq_len = 4 * n + 4
 
     if use_native and generator is None:
@@ -62,6 +70,7 @@ def generate_multihop_batch(
             y = torch.from_numpy(y_np).to(device)
             answer_pos = torch.full((batch_size,), seq_len - 2, dtype=torch.long, device=device)
             return x, y, answer_pos
+        generator = torch.Generator().manual_seed(native_seed)
 
     input_ids = torch.zeros((batch_size, seq_len), dtype=torch.long)
     targets = torch.full((batch_size, seq_len), -100, dtype=torch.long)
@@ -92,7 +101,7 @@ def generate_multihop_batch(
 
         input_ids[b, pos] = cfg.query_token
         input_ids[b, pos + 1] = cfg.vocab_offset + start
-        input_ids[b, pos + 2] = cfg.answer_token
+        input_ids[b, pos + 2] = marker
         input_ids[b, pos + 3] = cfg.vocab_offset + target_node
 
         # Next-token prediction: input[:, :-1] predicts targets[:, 1:] -> supervise final token!
